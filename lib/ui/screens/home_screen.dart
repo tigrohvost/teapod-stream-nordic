@@ -436,7 +436,6 @@ class _PowerCore extends StatefulWidget {
 
 class _PowerCoreState extends State<_PowerCore>
     with SingleTickerProviderStateMixin {
-  static const _opossumAsset = 'assets/brave_opossum.png';
   late final AnimationController _spin;
 
   @override
@@ -569,8 +568,9 @@ class _PowerCoreState extends State<_PowerCore>
                               BlendMode.plus,
                             ),
                             child: Image.asset(
-                              _opossumAsset,
+                              t.palette.mascotAsset,
                               fit: BoxFit.cover,
+                              excludeFromSemantics: true,
                             ),
                           ),
                         ),
@@ -849,6 +849,9 @@ class _ManagedWarning extends StatelessWidget {
   Widget build(BuildContext context) {
     const detail =
         'Маршруты и DNS применяются локально · TLS fingerprint управляется подпиской';
+    final warning = t.palette == AppPalette.nord
+        ? AppColors.accentOrange
+        : t.warning;
 
     return Container(
       width: double.infinity,
@@ -868,7 +871,7 @@ class _ManagedWarning extends StatelessWidget {
               text: '[managed] ',
               style: AppTheme.mono(
                 size: 10,
-                color: AppColors.accentOrange,
+                color: warning,
                 letterSpacing: 0.5,
               ),
             ),

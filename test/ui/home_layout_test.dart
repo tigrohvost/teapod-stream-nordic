@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:teapodstream/app.dart';
+import 'package:teapodstream/core/constants/app_constants.dart';
 import 'package:teapodstream/core/interfaces/vpn_engine.dart';
 import 'package:teapodstream/core/models/vpn_config.dart';
 import 'package:teapodstream/protocols/xray/vless_parser.dart';
@@ -36,6 +37,9 @@ class _Vpn extends VpnNotifier {
   @override
   Future<void> disconnect() async =>
       state = state.copyWith(connectionState: VpnState.disconnected);
+
+  @override
+  Future<VpnState?> syncNativeState() async => null;
 }
 
 class _Settings extends SettingsNotifier {
@@ -83,6 +87,35 @@ void main() {
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
 
+  ProviderScope withOverrides(
+    Widget child, {
+    VpnState2 vpn = const VpnState2(),
+    VpnConfig? selected,
+  }) {
+    return ProviderScope(
+      overrides: [
+        vpnProvider.overrideWith(() => _Vpn(vpn)),
+        settingsProvider.overrideWith(_Settings.new),
+        ipInfoProvider.overrideWith(_IpInfo.new),
+        configProvider.overrideWith(
+          () => _Configs(selected == null ? [] : [selected]),
+        ),
+        profileProvider.overrideWith(_Profiles.new),
+        effectiveConfigProvider.overrideWith((ref) => selected),
+        pendingReconnectProvider.overrideWith((ref) => false),
+        appVersionProvider.overrideWith((ref) async => 'v1.6.4'),
+      ],
+      child: child,
+    );
+  }
+
+  void setPhoneSize(WidgetTester tester, {double width = 360}) {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = Size(width, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  }
+
   Future<void> pumpScreen(
     WidgetTester tester, {
     double scale = 1,
@@ -93,25 +126,10 @@ void main() {
     double width = 360,
     VpnConfig? selected,
   }) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = Size(width, 800);
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    setPhoneSize(tester, width: width);
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          vpnProvider.overrideWith(() => _Vpn(vpn)),
-          settingsProvider.overrideWith(_Settings.new),
-          ipInfoProvider.overrideWith(_IpInfo.new),
-          configProvider.overrideWith(
-            () => _Configs(selected == null ? [] : [selected]),
-          ),
-          profileProvider.overrideWith(_Profiles.new),
-          effectiveConfigProvider.overrideWith((ref) => selected),
-          pendingReconnectProvider.overrideWith((ref) => false),
-          appVersionProvider.overrideWith((ref) async => 'v1.6.4'),
-        ],
-        child: MaterialApp(
+      withOverrides(
+        MaterialApp(
           theme: AppTheme.build(brightness, AppColors.accentCyan),
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context).copyWith(
@@ -122,6 +140,8 @@ void main() {
           ),
           home: RepaintBoundary(key: const Key('capture'), child: screen),
         ),
+        vpn: vpn,
+        selected: selected,
       ),
     );
     await tester.runAsync(
@@ -151,6 +171,76 @@ void main() {
       rendered.dispose();
     });
   }
+
+  testWidgets('appearance switches mascots and restores the selected palette', (
+    tester,
+  ) async {
+    setPhoneSize(tester);
+    final nordAccent = AppColors.accentGreen.toARGB32();
+    SharedPreferences.setMockInitialValues({'accent_color': nordAccent});
+    final messenger = tester.binding.defaultBinaryMessenger;
+    for (final channel in [
+      const MethodChannel(AppConstants.methodChannel),
+      const MethodChannel('${AppConstants.methodChannel}/events'),
+    ]) {
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
+
+    Future<void> pumpApp() async {
+      await tester.pumpWidget(
+        withOverrides(
+          const RepaintBoundary(key: Key('capture'), child: TeapodApp()),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tapLabel(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> checkHome(AppPalette palette, Brightness brightness) async {
+      final context = tester.element(find.byType(HomeScreen));
+      final theme = Theme.of(context);
+      expect(theme.brightness, brightness);
+      expect(theme.extension<TeapodTokens>()!.palette, palette);
+      final images = tester.widgetList<Image>(find.byType(Image));
+      expect(images.map((image) => (image.image as AssetImage).assetName), [
+        palette.mascotAsset,
+      ]);
+      await tester.runAsync(
+        () => precacheImage(AssetImage(palette.mascotAsset), context),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await pumpApp();
+    await checkHome(AppPalette.nord, Brightness.dark);
+    await tapLabel('НАСТРОЙКИ');
+    await tapLabel('Розовая');
+    await capture(tester, 'settings-pink-dark');
+    await tapLabel('VPN');
+    await checkHome(AppPalette.pink, Brightness.dark);
+    await capture(tester, 'home-pink-dark');
+
+    await tapLabel('НАСТРОЙКИ');
+    await tapLabel('СВЕТЛАЯ');
+    await tester.pumpWidget(const SizedBox.shrink());
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    await pumpApp();
+    await checkHome(AppPalette.pink, Brightness.light);
+    await capture(tester, 'home-pink-light');
+
+    await tapLabel('НАСТРОЙКИ');
+    await tapLabel('Nord');
+    await tapLabel('VPN');
+    await checkHome(AppPalette.nord, Brightness.light);
+    expect(prefs.getInt('accent_color'), nordAccent);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final width in [320.0, 360.0]) {
     for (final brightness in Brightness.values) {

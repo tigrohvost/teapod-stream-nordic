@@ -1,7 +1,7 @@
 name: teapodstream
 description: "VPN client supporting xray protocol with TUN interface"
 publish_to: 'none'
-version: 1.6.11-phone+10611
+version: 1.6.13-phone+10613
 
 environment:
   sdk: ^3.11.4
@@ -61,4 +61,5 @@ flutter:
   assets:
     - assets/binaries/
     - assets/brave_opossum.png
+    - assets/rose_unicorn.png
     - assets/fonts/
