@@ -539,17 +539,7 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
               label: 'Копировать URL',
               onTap: () async {
                 Navigator.pop(ctx);
-                if (config.rawUri != null) {
-                  await Clipboard.setData(ClipboardData(text: config.rawUri!));
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('URL скопирован'),
-                        duration: Duration(seconds: 1),
-                      ),
-                    );
-                  }
-                }
+                await _copyConfigUrl(context, config);
               },
             ),
             _SheetTile(
@@ -575,6 +565,30 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _copyConfigUrl(BuildContext context, VpnConfig config) async {
+    final originalUri = config.rawUri;
+    final hasOriginalUri = originalUri != null && originalUri.trim().isNotEmpty;
+    final link = hasOriginalUri
+        ? originalUri
+        : ConnectionsBundle(
+            exportedAt: DateTime.now(),
+            configs: [config.copyWith(subscriptionId: null)],
+          ).toDeeplink();
+    var message = hasOriginalUri
+        ? 'URL скопирован'
+        : 'Ссылка Teapod скопирована';
+    try {
+      await Clipboard.setData(ClipboardData(text: link));
+    } on PlatformException {
+      message = 'Не удалось скопировать ссылку';
+    }
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
+    }
   }
 
   Future<void> _renameConfig(

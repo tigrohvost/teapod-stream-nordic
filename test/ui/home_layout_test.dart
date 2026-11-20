@@ -11,6 +11,8 @@ import 'package:teapodstream/app.dart';
 import 'package:teapodstream/core/constants/app_constants.dart';
 import 'package:teapodstream/core/interfaces/vpn_engine.dart';
 import 'package:teapodstream/core/models/vpn_config.dart';
+import 'package:teapodstream/core/services/deeplink_router.dart';
+import 'package:teapodstream/core/services/import_service.dart';
 import 'package:teapodstream/protocols/xray/vless_parser.dart';
 import 'package:teapodstream/core/services/settings_service.dart';
 import 'package:teapodstream/providers/app_info_provider.dart';
@@ -171,6 +173,63 @@ void main() {
       rendered.dispose();
     });
   }
+
+  testWidgets(
+    'configuration menu copies connection links including managed JSON',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'cfg_hide_groups': true});
+      const original = 'trojan://fixture@copy.example.test:443#URI-fixture';
+      const managedJson =
+          '{"outbounds":[{"tag":"proxy","protocol":"trojan",'
+          '"settings":{"servers":[{"address":"managed.example.test","port":443,'
+          '"password":"fixture"}]}},{"tag":"direct","protocol":"freedom"}]}';
+      final ordinary = VlessParser.parseUri(original)!;
+      final managed = VpnConfig.fromJson({
+        ...ordinary.toJson(),
+        'id': 'managed-fixture',
+        'name': 'JSON fixture',
+        'rawUri': null,
+        'rawXrayConfig': managedJson,
+      });
+      final writes = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          writes.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      Future<String> copyFromMenu(VpnConfig config) async {
+        writes.clear();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpScreen(
+          tester,
+          screen: const ConfigsScreen(),
+          selected: config,
+        );
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Копировать URL'));
+        await tester.pumpAndSettle();
+        return writes.single;
+      }
+
+      expect(await copyFromMenu(ordinary), original);
+      final copied = await copyFromMenu(managed);
+      final bundle = DeeplinkRouter.parse(copied)!.connectionsBundle!;
+      expect(bundle.configs.single.rawXrayConfig, managedJson);
+      expect(bundle.subscriptions, isEmpty);
+      expect(find.text('Ссылка Teapod скопирована'), findsOneWidget);
+      final plan = await ImportService().prepare(bundle);
+      final (imported, result) = ImportService.apply(ConfigState(), plan);
+      expect(result.addedConfigs, 1);
+      expect(imported.standaloneConfigs.single.rawXrayConfig, managedJson);
+    },
+  );
 
   testWidgets('appearance switches mascots and restores the selected palette', (
     tester,
