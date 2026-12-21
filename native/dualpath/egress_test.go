@@ -245,3 +245,23 @@ func TestSessionWaitHasIndependentDeadline(t *testing.T) {
 		t.Fatal("closed manager admitted traffic")
 	}
 }
+
+func TestRecoveryProbeDelay(t *testing.T) {
+	for _, tc := range []struct {
+		selected, name string
+		h              exitHealth
+		want           time.Duration
+	}{
+		{"block", "primary", exitHealth{}, 2500 * time.Millisecond},
+		{"block", "fallback", exitHealth{good: 2}, 2500 * time.Millisecond},
+		{"block", "fallback", exitHealth{bad: 2}, 15 * time.Second},
+		{"block", "primary", exitHealth{bad: 99}, 30 * time.Second},
+		{"primary", "primary", exitHealth{good: 3}, 10 * time.Second},
+		{"primary", "fallback", exitHealth{good: 3}, 20 * time.Second},
+		{"fallback", "primary", exitHealth{good: 1}, 10 * time.Second},
+	} {
+		if got := egressProbeDelay(tc.selected, tc.name, tc.h); got != tc.want {
+			t.Errorf("probe delay for %+v = %v", tc, got)
+		}
+	}
+}
