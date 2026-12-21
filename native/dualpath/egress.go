@@ -139,6 +139,21 @@ func (cm *clientManager) transportsUnavailable() bool {
 	}
 	return true
 }
+// Keep all three independent checks. Shorten only the wait while admission
+// is closed, and bound background work when there is no usable network.
+func egressProbeDelay(selected, name string, h exitHealth) time.Duration {
+	if selected == "block" {
+		if h.bad < 2 {
+			return 2500 * time.Millisecond
+		}
+		return time.Duration(min(30, 5+5*h.bad)) * time.Second
+	}
+	if selected != name && h.good >= 3 {
+		return 20 * time.Second
+	}
+	return 10 * time.Second
+}
+
 func (e *egressSelector) start() {
 	for _, name := range []string{"primary", "fallback"} {
 		go func(name string) {
@@ -161,16 +176,11 @@ func (e *egressSelector) start() {
 				case <-e.done:
 					return
 				}
-				// A warm independent path costs two small requests every 20 seconds.
-				// Startup recovery and the active path are sampled every 8 seconds.
 				e.mu.Lock()
 				h := *e.health[name]
-				active := e.selected == name
+				selected := e.selected
 				e.mu.Unlock()
-				delay := 10 * time.Second
-				if !active && h.good >= 3 {
-					delay = 20 * time.Second
-				}
+				delay := egressProbeDelay(selected, name, h)
 				delay -= time.Since(started)
 				if delay < 500*time.Millisecond {
 					delay = 500 * time.Millisecond
