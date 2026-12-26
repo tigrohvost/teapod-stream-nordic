@@ -1,19 +1,85 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/services/settings_service.dart';
+import '../../providers/profile_provider.dart';
+import '../../providers/settings_provider.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import 'pressable.dart';
 
 /// Снэкбар «профиль только для чтения» — единый для всех заблокированных рядов.
-void showReadonlySnack(BuildContext context) {
+void showReadonlySnack(BuildContext context, [String? reason]) {
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
     ..showSnackBar(
-      const SnackBar(
-        content: Text('Профиль только для чтения'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Text(reason ?? 'Профиль только для чтения'),
+        duration: const Duration(seconds: 2),
       ),
     );
+}
+
+/// A sheet may outlive the profile from which it was opened.
+Future<bool> saveProfileSettings(
+  BuildContext context,
+  WidgetRef ref,
+  String? profileId,
+  AppSettings Function(AppSettings current) edit,
+) async {
+  if (!context.mounted) return false;
+  final active = ref.read(profileProvider).asData?.value;
+  final current = ref.read(settingsProvider).asData?.value;
+  if (active == null ||
+      active.activeProfileId != profileId ||
+      current == null) {
+    showReadonlySnack(context, 'Профиль изменился. Повторите действие.');
+    return false;
+  }
+  if (active.isReadonly) {
+    showReadonlySnack(context);
+    return false;
+  }
+  try {
+    final saved = await ref
+        .read(settingsProvider.notifier)
+        .save(edit(current), expectedProfileId: profileId);
+    if (saved) return true;
+  } catch (_) {
+    // Do not expose storage errors or credentials in the UI.
+  }
+  if (context.mounted) {
+    showReadonlySnack(
+      context,
+      'Не удалось сохранить настройки. Повторите попытку.',
+    );
+  }
+  return false;
+}
+
+class ReadonlyProfileNotice extends StatelessWidget {
+  const ReadonlyProfileNotice({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<TeapodTokens>()!;
+    return Container(
+      color: t.accentFade,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      child: Row(
+        children: [
+          Icon(Icons.lock_outline, color: t.textDim, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Профиль только для чтения. Для изменений выберите другой профиль в настройках.',
+              style: AppTheme.sans(size: 14, color: t.text),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // ── Row: toggle ───────────────────────────────────────────────────
@@ -22,6 +88,7 @@ class SetRowToggle extends StatelessWidget {
   final TeapodTokens t;
   final String title;
   final String? hint;
+  final String? lockedReason;
   final bool value;
   final bool locked;
   final void Function(bool) onChange;
@@ -34,20 +101,21 @@ class SetRowToggle extends StatelessWidget {
     required this.onChange,
     this.locked = false,
     this.hint,
+    this.lockedReason,
   });
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       label: title,
-      hint: hint,
+      hint: locked ? lockedReason ?? 'Профиль только для чтения' : hint,
       toggled: value,
       enabled: !locked,
       onTap: locked ? null : () => onChange(!value),
       excludeSemantics: true,
       child: Pressable(
         onTap: locked
-            ? () => showReadonlySnack(context)
+            ? () => showReadonlySnack(context, lockedReason)
             : () => onChange(!value),
         child: Container(
           padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
@@ -304,41 +372,109 @@ class SetCredField extends StatelessWidget {
 
 // ── Compact numeric text field (порт, MTU, интервалы) ────────────
 
-class SetNumField extends StatelessWidget {
+class SetNumField extends StatefulWidget {
   final TeapodTokens t;
-  final TextEditingController controller;
+  final int value;
+  final int minimum;
+  final int maximum;
   final bool enabled;
-  final String hint;
-  final void Function(String) onChanged;
+  final Future<bool> Function(int value) onSave;
 
   const SetNumField({
     super.key,
     required this.t,
-    required this.controller,
+    required this.value,
+    required this.minimum,
+    required this.maximum,
     required this.enabled,
-    required this.hint,
-    required this.onChanged,
+    required this.onSave,
   });
 
   @override
+  State<SetNumField> createState() => _SetNumFieldState();
+}
+
+class _SetNumFieldState extends State<SetNumField> {
+  late final _controller = TextEditingController(text: widget.value.toString());
+  late final _focus = FocusNode()..addListener(_focusChanged);
+  bool _edited = false;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void didUpdateWidget(SetNumField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if ((oldWidget.enabled && !widget.enabled) ||
+        (!_edited && widget.value != oldWidget.value)) {
+      _controller.text = widget.value.toString();
+      _edited = false;
+      _error = null;
+    }
+  }
+
+  void _focusChanged() {
+    if (!_focus.hasFocus) _finish();
+  }
+
+  Future<void> _finish() async {
+    if (!_edited || !mounted || !widget.enabled || _saving) return;
+    _edited = false;
+    final number = int.tryParse(_controller.text);
+    if (number == null || number < widget.minimum || number > widget.maximum) {
+      _controller.text = widget.value.toString();
+      setState(
+        () => _error =
+            'Не сохранено. Введите ${widget.minimum}–${widget.maximum}',
+      );
+      return;
+    }
+    _controller.text = number.toString();
+    if (number == widget.value) return;
+    setState(() => _saving = true);
+    final saved = await widget.onSave(number);
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      if (!saved) {
+        _controller.text = widget.value.toString();
+        _error = 'Не удалось сохранить';
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final t = widget.t;
     return SizedBox(
-      width: 90,
+      width: 186,
       child: TextField(
-        controller: controller,
-        enabled: enabled,
+        controller: _controller,
+        focusNode: _focus,
+        enabled: widget.enabled && !_saving,
         textAlign: TextAlign.center,
         keyboardType: TextInputType.number,
         inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-        onChanged: onChanged,
-        onEditingComplete: () => FocusScope.of(context).unfocus(),
+        onChanged: (_) {
+          _edited = true;
+          if (_error != null) setState(() => _error = null);
+        },
+        onTapOutside: (_) => _focus.unfocus(),
+        onEditingComplete: _focus.unfocus,
         style: AppTheme.mono(size: 13, color: t.text),
         decoration: InputDecoration(
-          hintText: hint,
-          hintStyle: AppTheme.mono(size: 12, color: t.textMuted),
+          errorText: _error,
+          errorMaxLines: 5,
+          errorStyle: AppTheme.sans(size: 12, color: t.dangerText),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 8,
-            vertical: 6,
+            vertical: 10,
           ),
           isDense: true,
           enabledBorder: OutlineInputBorder(
@@ -390,6 +526,9 @@ class SetSegSquare extends StatelessWidget {
             button: true,
             selected: active,
             enabled: !locked,
+            label: lab,
+            excludeSemantics: true,
+            onTap: locked ? null : () => onChanged(val),
             child: Pressable(
               onTap: locked
                   ? () => showReadonlySnack(context)
@@ -455,17 +594,14 @@ class SetSectionHeader extends StatelessWidget {
           const SizedBox(width: 8),
           Text('·', style: AppTheme.mono(size: 10, color: t.textMuted)),
           const SizedBox(width: 8),
-          Text(
-            label.toUpperCase(),
-            style: AppTheme.mono(size: 10, color: t.textDim, letterSpacing: 1),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
+          Flexible(
             child: Text(
-              '—' * 16,
-              style: AppTheme.mono(size: 10, color: t.textMuted),
-              overflow: TextOverflow.clip,
-              maxLines: 1,
+              label.toUpperCase(),
+              style: AppTheme.mono(
+                size: 10,
+                color: t.textDim,
+                letterSpacing: 1,
+              ),
             ),
           ),
         ],

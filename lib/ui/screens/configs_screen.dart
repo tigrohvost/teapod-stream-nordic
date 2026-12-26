@@ -17,6 +17,7 @@ import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../widgets/hero_panel.dart';
 import '../widgets/pressable.dart';
+import '../widgets/reconnect_banner.dart';
 import 'add_config_screen.dart';
 
 class ConfigsScreen extends ConsumerStatefulWidget {
@@ -30,6 +31,7 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
   final Set<String> _expandedSubs = {};
   bool _isPinging = false;
   bool _isRefreshingAll = false;
+  final _refreshingSubscriptions = <String>{};
   bool _hideGroups = false;
   bool _sortByPing = false;
   bool _sortMode = false; // явный режим ручной сортировки (не персистится)
@@ -71,6 +73,8 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
     final configStateAsync = ref.watch(configProvider);
     // Only the connection state: the whole VpnState2 changes every stats tick.
     final connectionState = ref.watch(vpnConnectionStateProvider);
+    final selected = ref.watch(effectiveConfigProvider);
+    final live = ref.watch(appliedServerProvider);
     final t = Theme.of(context).extension<TeapodTokens>()!;
 
     ref.listen<AsyncValue<ConfigState>>(configProvider, (prev, next) {
@@ -130,6 +134,48 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
                 orElse: () => null,
               ),
             ),
+            if (connectionState == VpnState.connected &&
+                selected != null &&
+                selected.connectionIdentity != live?.connectionIdentity)
+              ColoredBox(
+                color: t.accentFade,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 4, 0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Сейчас · ${live?.name ?? 'сервер неизвестен'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.sans(size: 13, color: t.text),
+                            ),
+                            Text(
+                              'Выбран · ${selected.name}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.sans(
+                                size: 13,
+                                color: t.accentText,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => applyConnectionChanges(context, ref),
+                        child: Text(
+                          'Применить',
+                          style: AppTheme.sans(size: 13, color: t.accentText),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             Expanded(
               child: configStateAsync.when(
                 loading: () => Center(
@@ -140,7 +186,7 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
                 ),
                 error: (e, _) => Center(
                   child: Text(
-                    'Ошибка: $e',
+                    'Не удалось загрузить конфигурации. Проверьте журнал.',
                     style: AppTheme.mono(size: 12, color: t.danger),
                   ),
                 ),
@@ -161,6 +207,13 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
   ) {
     if (cs.configs.isEmpty && cs.subscriptions.isEmpty) {
       return _EmptyState(onAdd: () => _openAddConfig(context));
+    }
+    if (cs.activeSubscriptionId != null) {
+      final selected = ref.watch(effectiveConfigProvider);
+      cs = cs.copyWith(
+        activeConfigId: selected?.id,
+        clearActive: selected == null,
+      );
     }
     if (_hideGroups) return _buildFlatList(context, cs, connectionState, t);
     return _buildGroupedList(context, cs, connectionState, t);
@@ -319,7 +372,8 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
                 }
               });
             },
-            onRefresh: () => _refreshSubscription(context, ref, subs[i]),
+            isRefreshing: _refreshingSubscriptions.contains(subs[i].id),
+            onRefresh: () => _refreshSubscription(subs[i]),
             onRename: () => _renameSubscription(context, ref, subs[i]),
             onEditUrl: () => _editSubscriptionUrl(context, ref, subs[i]),
             onDelete: () => _deleteSubscription(context, ref, subs[i]),
@@ -420,8 +474,23 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
     await ref.read(configProvider.notifier).setActiveConfig(config.id);
     if (!mounted) return;
     final vpnState = ref.read(vpnProvider);
-    if (vpnState.isConnected || vpnState.isBusy) {
-      ref.read(vpnProvider.notifier).reconnectWithNewConfig();
+    if (vpnState.isConnected) {
+      await ref
+          .read(vpnProvider.notifier)
+          .reconnectWithNewConfig(expectedIdentity: config.connectionIdentity);
+      if (!mounted) return;
+      final after = ref.read(vpnProvider);
+      if (after.isConnected &&
+          after.error != null &&
+          after.appliedServerIdentity != config.connectionIdentity) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось сменить сервер. Прежнее соединение сохранено.',
+            ),
+          ),
+        );
+      }
     }
   }
 
@@ -728,86 +797,93 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
     }
   }
 
-  Future<void> _refreshSubscription(
-    BuildContext context,
-    WidgetRef ref,
-    Subscription sub, {
-    bool allowSelfSigned = false,
-  }) async {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
+  void _showSubscriptionResult(SubscriptionRefreshResult result) {
+    final message = !result.applied
+        ? 'Запрос устарел. Данные не изменены.'
+        : result.skipped == 0
+        ? 'Подписка обновлена'
+        : 'Подписка обновлена. Пропущено подключений — ${result.skipped}.';
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _refreshSubscription(Subscription sub) async {
+    if (!mounted || _refreshingSubscriptions.contains(sub.id)) return;
+    setState(() => _refreshingSubscriptions.add(sub.id));
     try {
-      await ref
-          .read(configProvider.notifier)
-          .addSubscriptionFromUrl(
-            sub.url,
-            name: sub.name,
-            allowSelfSigned: allowSelfSigned,
-          );
-      if (context.mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Подписка обновлена')));
+      final notifier = ref.read(configProvider.notifier);
+      SubscriptionRefreshResult result;
+      try {
+        result = await notifier.refreshSubscription(sub);
+      } on UntrustedCertificateException catch (e) {
+        if (!mounted) return;
+        final confirmed = await _confirmCertificate(e);
+        if (!mounted || !confirmed) return;
+        result = await notifier.refreshSubscription(sub, allowSelfSigned: true);
       }
-    } on UntrustedCertificateException catch (e) {
-      if (!context.mounted) return;
-      Navigator.pop(context);
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Ненадёжный сертификат'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Сервер использует самоподписанный или неизвестный сертификат. '
-                'Соединение может быть небезопасным.',
+      if (mounted) _showSubscriptionResult(result);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(subscriptionFailureMessage(e)),
+            action: SnackBarAction(
+              label: 'Повторить',
+              onPressed: () => _refreshSubscription(sub),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _refreshingSubscriptions.remove(sub.id));
+    }
+  }
+
+  Future<bool> _confirmCertificate(UntrustedCertificateException e) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Ненадёжный сертификат'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Сервер использует самоподписанный или неизвестный сертификат. '
+                  'Соединение может быть небезопасным.',
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Сервер: ${e.host}',
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                ),
+                Text(
+                  'Сертификат: ${e.subject}',
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                ),
+                Text(
+                  'Издатель: ${e.issuer}',
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                const Text('Продолжить всё равно?'),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Отмена'),
               ),
-              const SizedBox(height: 12),
-              Text(
-                'Сервер: ${e.host}',
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Продолжить'),
               ),
-              Text(
-                'Сертификат: ${e.subject}',
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-              ),
-              Text(
-                'Издатель: ${e.issuer}',
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              const Text('Продолжить всё равно?'),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Отмена'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Продолжить'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed == true && context.mounted) {
-        await _refreshSubscription(context, ref, sub, allowSelfSigned: true);
-      }
-    } catch (e) {
-      if (context.mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Ошибка обновления: $e')));
-      }
-    }
+        ) ??
+        false;
   }
 
   Future<void> _renameSubscription(
@@ -883,23 +959,19 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
         ],
       ),
     );
-    if (ok == true && controller.text.trim().isNotEmpty) {
-      final updatedUrl = controller.text.trim();
-      try {
-        await ref
-            .read(configProvider.notifier)
-            .replaceSubscriptionUrl(sub.id, updatedUrl);
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Подписка обновлена по новому URL')),
-          );
-        }
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text('Ошибка обновления: $e')));
-        }
+    if (ok != true || !context.mounted) return;
+    final updatedUrl = controller.text.trim();
+    if (updatedUrl.isEmpty) return;
+    try {
+      final result = await ref
+          .read(configProvider.notifier)
+          .replaceSubscriptionUrl(sub.id, updatedUrl, expectedUrl: sub.url);
+      if (mounted) _showSubscriptionResult(result);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(subscriptionFailureMessage(e))));
       }
     }
   }
@@ -936,20 +1008,40 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
     }
   }
 
-  Future<void> _refreshAllSubscriptions() async {
-    if (_isRefreshingAll) return;
+  Future<void> _refreshAllSubscriptions([List<Subscription>? retry]) async {
+    if (!mounted || _isRefreshingAll) return;
     setState(() => _isRefreshingAll = true);
     try {
-      final configState = ref
-          .read(configProvider)
-          .maybeWhen(data: (d) => d, orElse: () => null);
-      if (configState == null) return;
-      for (final sub in configState.subscriptions) {
-        try {
-          await ref
-              .read(configProvider.notifier)
-              .addSubscriptionFromUrl(sub.url, name: sub.name);
-        } catch (_) {}
+      final result = await ref
+          .read(configProvider.notifier)
+          .refreshSubscriptions(only: retry);
+      if (!mounted) return;
+      final failed = result.failed;
+      final total = result.updated + failed.length + result.superseded;
+      final message = [
+        'Обновлено подписок — ${result.updated} из $total',
+        if (failed.isNotEmpty) 'Ошибок — ${failed.length}',
+        if (result.superseded > 0)
+          'Пропущено устаревших запросов — ${result.superseded}',
+        if (result.skippedConfigs > 0)
+          'Пропущено подключений — ${result.skippedConfigs}',
+      ].join('\n');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          action: failed.isEmpty
+              ? null
+              : SnackBarAction(
+                  label: 'Повторить (${failed.length})',
+                  onPressed: () => _refreshAllSubscriptions(failed),
+                ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(subscriptionFailureMessage(e))));
       }
     } finally {
       if (mounted) setState(() => _isRefreshingAll = false);
@@ -1295,6 +1387,7 @@ class _SubGroup extends StatelessWidget {
   final bool canReorderGroup;
   final bool sortMode;
   final VoidCallback onToggle;
+  final bool isRefreshing;
   final VoidCallback onRefresh;
   final VoidCallback onRename;
   final VoidCallback onEditUrl;
@@ -1318,6 +1411,7 @@ class _SubGroup extends StatelessWidget {
     required this.canReorderGroup,
     required this.sortMode,
     required this.onToggle,
+    required this.isRefreshing,
     required this.onRefresh,
     required this.onRename,
     required this.onEditUrl,
@@ -1338,19 +1432,50 @@ class _SubGroup extends StatelessWidget {
     return '${diff.inDays} д назад';
   }
 
-  String? get _expireLabel {
-    final exp = sub.expireAt;
-    if (exp == null) return null;
-    final days = exp.difference(DateTime.now()).inDays;
-    if (days < 0) return 'Истёк';
-    if (days == 0) return 'expires:today';
-    return null;
+  // Update an open list at the two relevant local midnights and at expiry.
+  // Cancelling the stream when the row disappears also cancels its timer.
+  Stream<void> _expiryChanges(DateTime expiry) async* {
+    for (final instant in [
+      DateUtils.addDaysToDate(expiry, -1),
+      DateUtils.dateOnly(expiry),
+      expiry,
+    ]) {
+      final delay = instant.difference(DateTime.now());
+      if (delay > Duration.zero) {
+        final wait = Duration(milliseconds: delay.inMilliseconds + 1);
+        yield* Stream<void>.periodic(wait, (_) {}).take(1);
+      }
+    }
+  }
+
+  String _localTime(DateTime at) {
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(at.day)}.${two(at.month)}.${at.year} ${two(at.hour)}:${two(at.minute)}';
   }
 
   @override
   Widget build(BuildContext context) {
+    final expiry = sub.expireAt?.toLocal();
+    if (expiry == null || !expiry.isAfter(DateTime.now())) {
+      return _buildGroup(context, expiry);
+    }
+    return StreamBuilder<void>(
+      stream: _expiryChanges(expiry),
+      builder: (context, _) => _buildGroup(context, expiry),
+    );
+  }
+
+  Widget _buildGroup(BuildContext context, DateTime? expiry) {
     final hexAddr = '0x${addr.toString().padLeft(2, '0')}';
-    final expireLabel = _expireLabel;
+    final now = DateTime.now();
+    final expired = expiry != null && !expiry.isAfter(now);
+    final expireLabel = expired
+        ? 'Срок истёк'
+        : DateUtils.isSameDay(expiry, now)
+        ? 'Истекает сегодня'
+        : DateUtils.isSameDay(expiry, DateUtils.addDaysToDate(now, 1))
+        ? 'Истекает завтра'
+        : null;
 
     final Widget addrWidget = SizedBox(
       width: 32,
@@ -1402,38 +1527,34 @@ class _SubGroup extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(height: 2),
-                            Row(
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 2,
                               children: [
                                 Text(
-                                  'cnt=${configs.length}',
+                                  'Серверов — ${configs.length}',
                                   style: AppTheme.mono(
                                     size: 10,
                                     color: t.textMuted,
                                   ),
                                 ),
                                 Text(
-                                  ' · $_lastRefresh',
+                                  _lastRefresh,
                                   style: AppTheme.mono(
                                     size: 10,
                                     color: t.textMuted,
                                   ),
                                 ),
-                                if (expireLabel != null) ...[
-                                  Text(
-                                    ' · ',
-                                    style: AppTheme.mono(
-                                      size: 10,
-                                      color: t.textMuted,
-                                    ),
-                                  ),
+                                if (expireLabel != null)
                                   Text(
                                     expireLabel,
                                     style: AppTheme.mono(
                                       size: 10,
-                                      color: t.danger,
+                                      color: expired
+                                          ? t.dangerText
+                                          : t.warningText,
                                     ),
                                   ),
-                                ],
                               ],
                             ),
                           ],
@@ -1454,16 +1575,24 @@ class _SubGroup extends StatelessWidget {
                       ),
                     )
                   else ...[
-                    GestureDetector(
-                      onTap: onRefresh,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(8, 11, 8, 11),
-                        child: Icon(
-                          Icons.refresh_rounded,
-                          size: 16,
-                          color: t.textMuted,
-                        ),
-                      ),
+                    IconButton(
+                      tooltip: isRefreshing
+                          ? 'Обновление подписки'
+                          : 'Обновить подписку',
+                      onPressed: isRefreshing ? null : onRefresh,
+                      icon: isRefreshing
+                          ? SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.5,
+                                color: t.accent,
+                              ),
+                            )
+                          : Icon(
+                              Icons.refresh_rounded,
+                              size: 16,
+                              color: t.textMuted,
+                            ),
                     ),
                     Semantics(
                       label: 'меню подписки',
@@ -1516,42 +1645,37 @@ class _SubGroup extends StatelessWidget {
               children: [
                 if (sub.totalBytes != null && sub.totalBytes! > 0)
                   _DataUsageBanner(t: t, sub: sub),
-                // Expired renewal banner
-                if (sub.expireAt != null &&
-                    sub.expireAt!.difference(DateTime.now()).inDays <= 0)
+                if (expiry != null)
                   Container(
-                    padding: const EdgeInsets.fromLTRB(52, 10, 20, 12),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 6,
+                    ),
                     decoration: BoxDecoration(
                       border: Border(top: BorderSide(color: t.lineSoft)),
                     ),
-                    child: Row(
+                    child: Wrap(
+                      spacing: 8,
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Icon(Icons.bolt_rounded, size: 11, color: t.accent),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            'trial // renew subscription',
-                            style: AppTheme.mono(size: 11, color: t.textDim),
+                        Text(
+                          expired
+                              ? 'Срок истёк ${_localTime(expiry)}'
+                              : 'Действует до ${_localTime(expiry)}',
+                          style: AppTheme.mono(
+                            size: 11,
+                            color: expired ? t.dangerText : t.textDim,
                           ),
                         ),
-                        GestureDetector(
-                          onTap: onRefresh,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
-                            ),
-                            color: t.line,
+                        if (expireLabel != null)
+                          TextButton(
+                            onPressed: isRefreshing ? null : onRefresh,
                             child: Text(
-                              'RENEW',
-                              style: AppTheme.mono(
-                                size: 10,
-                                color: t.textDim,
-                                letterSpacing: 1,
-                              ),
+                              isRefreshing ? 'Обновление…' : 'Обновить данные',
                             ),
                           ),
-                        ),
                       ],
                     ),
                   ),
@@ -1822,15 +1946,18 @@ class _ConfigRow extends StatelessWidget {
     final ping = config.hasFreshProbe(DateTime.now()) ? config.latencyMs : null;
     final tagColor = isActive ? t.accentText : t.textDim;
     final tagBorder = isActive ? t.accent : t.line;
-    final leftPad = indent ? 52.0 : 20.0;
+    final compact =
+        MediaQuery.sizeOf(context).width < 380 ||
+        MediaQuery.textScalerOf(context).scale(12) > 16;
+    final leftPad = compact ? (indent ? 24.0 : 12.0) : (indent ? 52.0 : 20.0);
     final isDraggable = draggableIndex != null;
 
     final trailing = isDraggable
         ? ReorderableDragStartListener(
             index: draggableIndex!,
             child: SizedBox(
-              width: 36,
-              height: 40,
+              width: 48,
+              height: 48,
               child: Icon(Icons.drag_handle_rounded, size: 18, color: t.accent),
             ),
           )
@@ -1841,8 +1968,8 @@ class _ConfigRow extends StatelessWidget {
               onTap: onLongPress,
               behavior: HitTestBehavior.opaque,
               child: SizedBox(
-                width: 36,
-                height: 40,
+                width: 48,
+                height: 48,
                 child: Icon(Icons.more_vert, size: 16, color: t.textMuted),
               ),
             ),
@@ -1869,34 +1996,36 @@ class _ConfigRow extends StatelessWidget {
               padding: EdgeInsets.fromLTRB(leftPad, 6, 10, 6),
               child: Row(
                 children: [
-                  SizedBox(
-                    width: 32,
-                    child: Text(
-                      hexAddr,
-                      style: AppTheme.mono(size: 10, color: t.textMuted),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: tagBorder),
-                    ),
-                    constraints: const BoxConstraints(minWidth: 44),
-                    child: Text(
-                      _protoTag,
-                      textAlign: TextAlign.center,
-                      style: AppTheme.mono(
-                        size: 10,
-                        color: tagColor,
-                        letterSpacing: 1,
+                  if (!compact) ...[
+                    SizedBox(
+                      width: 32,
+                      child: Text(
+                        hexAddr,
+                        style: AppTheme.mono(size: 10, color: t.textMuted),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: tagBorder),
+                      ),
+                      constraints: const BoxConstraints(minWidth: 44),
+                      child: Text(
+                        _protoTag,
+                        textAlign: TextAlign.center,
+                        style: AppTheme.mono(
+                          size: 10,
+                          color: tagColor,
+                          letterSpacing: 1,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1913,7 +2042,7 @@ class _ConfigRow extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${config.address}:${config.port}',
+                          '${compact ? '$_protoTag · ' : ''}${config.address}:${config.port}',
                           style: AppTheme.mono(size: 10, color: t.textMuted),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -1929,7 +2058,7 @@ class _ConfigRow extends StatelessWidget {
                   ],
                   if (ping != null)
                     Text(
-                      'TCP ${ping}ms',
+                      compact ? '$ping мс' : 'TCP ${ping}ms',
                       style: AppTheme.mono(size: 11, color: t.accentText),
                     )
                   else
@@ -1941,7 +2070,7 @@ class _ConfigRow extends StatelessWidget {
                         ProbeStatus.running => 'TCP…',
                         ProbeStatus.failed => 'TCP ×',
                         ProbeStatus.cancelled => 'отмена',
-                        _ => 'не проверен',
+                        _ => compact ? '—' : 'не проверен',
                       }, style: AppTheme.mono(size: 9, color: t.textMuted)),
                     ),
                   trailing,

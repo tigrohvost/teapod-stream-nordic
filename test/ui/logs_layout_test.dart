@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:teapodstream/core/constants/app_constants.dart';
 import 'package:teapodstream/core/models/vpn_log_entry.dart';
 import 'package:teapodstream/core/services/log_service.dart';
+import 'package:teapodstream/protocols/xray/xray_engine.dart';
 import 'package:teapodstream/providers/vpn_provider.dart';
 import 'package:teapodstream/ui/screens/logs_screen.dart';
 import 'package:teapodstream/ui/theme/app_colors.dart';
@@ -11,6 +14,7 @@ import 'package:teapodstream/ui/theme/app_theme.dart';
 
 class _Vpn extends VpnNotifier {
   int clears = 0;
+  bool failClear = false;
 
   @override
   VpnState2 build() => const VpnState2();
@@ -18,7 +22,12 @@ class _Vpn extends VpnNotifier {
   @override
   Future<void> clearNativeLogs() async {
     clears++;
+    if (failClear) throw PlatformException(code: 'IO', message: '/private/log');
   }
+
+  @override
+  Future<String?> getLogFilePath() async =>
+      throw PlatformException(code: 'IO', message: '/private/log');
 }
 
 void main() {
@@ -36,6 +45,100 @@ void main() {
       AppTheme.sans(weight: weight);
     }
     await GoogleFonts.pendingFonts();
+  });
+
+  const channel = MethodChannel(AppConstants.methodChannel);
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+  test(
+    'native journal errors use stable codes without private details',
+    () async {
+      messenger.setMockMethodCallHandler(channel, (_) async {
+        throw PlatformException(
+          code: 'IO',
+          message: '/private/log',
+          details: 'secret',
+        );
+      });
+      Matcher failure(String code) => isA<PlatformException>()
+          .having((e) => e.code, 'code', code)
+          .having((e) => e.details, 'details', isNull)
+          .having((e) => e.message, 'message', isNot(contains('/private')));
+      final engine = XrayEngine();
+      await expectLater(engine.getLogs(), throwsA(failure('LOG_READ_FAILED')));
+      await expectLater(
+        engine.clearLogs(),
+        throwsA(failure('LOG_CLEAR_FAILED')),
+      );
+    },
+  );
+
+  test('a damaged line does not hide other journal entries', () async {
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => [
+        '1|info|first',
+        '8640000000000001|warning|bad time',
+        'unparseable',
+        '2|info|last',
+      ],
+    );
+    expect((await XrayEngine().getLogs()).map((e) => e.message), [
+      'first',
+      'last',
+    ]);
+  });
+
+  testWidgets('failed clear keeps the buffer and permits a retry', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 480);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final vpn = _Vpn()..failClear = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [vpnProvider.overrideWith(() => vpn)],
+        child: MaterialApp(
+          theme: AppTheme.build(Brightness.light, AppColors.accentCyan),
+          home: const LogsScreen(),
+        ),
+      ),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(LogsScreen)),
+    );
+    container.read(logServiceProvider.notifier).loadFromEntries([
+      VpnLogEntry.info('Запуск'),
+    ]);
+    await tester.pump();
+    Future<void> confirmClear() async {
+      await tester.tap(find.byTooltip('Очистить журнал'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Очистить'));
+      await tester.pumpAndSettle();
+    }
+
+    await confirmClear();
+    expect(
+      find.textContaining('Не удалось полностью очистить'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('/private'), findsNothing);
+    expect(container.read(logServiceProvider).single.message, 'Запуск');
+    vpn.failClear = false;
+    await confirmClear();
+    expect(vpn.clears, 2);
+    expect(container.read(logServiceProvider), isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Экспорт журнала'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Не удалось экспортировать'), findsOneWidget);
+    expect(find.textContaining('/private'), findsNothing);
   });
 
   for (final size in [

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
@@ -101,7 +102,302 @@ Future<String> _serve(String body) async {
   return 'http://127.0.0.1:${server.port}/sub';
 }
 
+String _url(String id) => 'https://sub.example.test/$id?token=private-token';
+
+class _Controlled extends SubscriptionService {
+  final requests = <String>[];
+  final failures = <String>{};
+  final waiting = <String, Completer<void>>{};
+  final started = Completer<void>();
+
+  @override
+  Future<SubscriptionFetchResult> fetchSubscription(
+    String url, {
+    bool allowSelfSigned = false,
+    HwidDeviceInfo? hwid,
+    String? userAgent,
+  }) async {
+    final id = Uri.parse(url).pathSegments.single;
+    requests.add(id);
+    final gate = waiting[id];
+    if (gate != null) {
+      if (!started.isCompleted) started.complete();
+      await gate.future;
+    }
+    if (failures.contains(id)) throw FormatException('Bad response from $url');
+    final config = _trojan('server-$id');
+    return SubscriptionFetchResult(
+      configs: [config, if (id == 'partial') config],
+      skippedItems: id == 'partial' ? 1 : 0,
+      totalBytes: 256,
+    );
+  }
+}
+
+ConfigState _subscriptions(List<String> ids) => ConfigState(
+  subscriptions: [
+    for (final id in ids)
+      Subscription(
+        id: id,
+        name: 'private-name-$id',
+        url: _url(id),
+        createdAt: DateTime(2026),
+      ),
+  ],
+  configs: [for (final id in ids) _trojan(id).copyWith(subscriptionId: id)],
+);
+
+Future<ProviderContainer> _catalog(
+  _Controlled remote,
+  List<String> ids, {
+  Future<HwidDeviceInfo?> Function()? hwid,
+  _Secure? storage,
+}) async {
+  final container = ProviderContainer(
+    overrides: [
+      configRepositoryProvider.overrideWithValue(
+        ConfigRepository(secure: storage ?? _Secure(_subscriptions(ids))),
+      ),
+      subscriptionServiceProvider.overrideWithValue(remote),
+      if (hwid == null)
+        settingsProvider.overrideWith(_Settings.new)
+      else ...[
+        settingsProvider.overrideWith(_HwidSettings.new),
+        hwidInfoProvider.overrideWithValue(hwid),
+      ],
+      configValidationProvider.overrideWithValue((_) async {}),
+    ],
+  );
+  addTearDown(container.dispose);
+  await container.read(configProvider.future);
+  return container;
+}
+
 void main() {
+  for (final automatic in [true, false]) {
+    test(
+      '${automatic ? 'background' : 'manual'} batch skips old URLs and removed entries',
+      () async {
+        final remote = _Controlled();
+        final gate = remote.waiting['first'] = Completer<void>();
+        final c = await _catalog(remote, ['first', 'old', 'deleted']);
+        final notifier = c.read(configProvider.notifier);
+        final pending = automatic
+            ? notifier.refreshStaleSubscriptions()
+            : notifier.refreshSubscriptions();
+        await remote.started.future;
+        await notifier.renameSubscription('first', 'Renamed');
+        await notifier.replaceSubscriptionUrl('old', _url('new'));
+        await notifier.removeSubscription('deleted');
+        gate.complete();
+        final summary = await pending;
+        expect(summary.updated, 1);
+        expect(summary.superseded, 2);
+        expect(summary.failed, isEmpty);
+        expect(remote.requests, ['first', 'new']);
+        final state = c.read(configProvider).requireValue;
+        expect(state.subscriptions.map((s) => s.url), [
+          _url('first'),
+          _url('new'),
+        ]);
+        expect(state.subscriptions.first.name, 'Renamed');
+        expect(state.subscriptions.last.totalBytes, 256);
+        expect(
+          state.configs.map((c) => c.name),
+          unorderedEquals(['server-first', 'server-new']),
+        );
+      },
+    );
+  }
+
+  test(
+    'obsolete single request cannot touch a new subscription with the same URL',
+    () async {
+      final remote = _Controlled();
+      final c = await _catalog(remote, ['old']);
+      final notifier = c.read(configProvider.notifier);
+      final stale = c.read(configProvider).requireValue.subscriptions.single;
+      await notifier.removeSubscription(stale.id);
+      await notifier.addSubscriptionFromUrl(stale.url);
+      final result = await notifier.refreshSubscription(
+        stale,
+        allowSelfSigned: true,
+      );
+      expect(result.applied, isFalse);
+      expect(result.configs, 0);
+      expect(remote.requests, ['old']);
+      expect(
+        c.read(configProvider).requireValue.subscriptions.single.id,
+        isNot(stale.id),
+      );
+    },
+  );
+
+  test(
+    'deletion during device lookup stops the request before dispatch',
+    () async {
+      final remote = _Controlled();
+      final started = Completer<void>();
+      final device = Completer<HwidDeviceInfo?>();
+      final c = await _catalog(
+        remote,
+        ['old'],
+        hwid: () {
+          started.complete();
+          return device.future;
+        },
+      );
+      final notifier = c.read(configProvider.notifier);
+      final pending = notifier.refreshSubscriptions();
+      await started.future;
+      await notifier.removeSubscription('old');
+      device.complete(null);
+      expect((await pending).superseded, 1);
+      expect(remote.requests, isEmpty);
+    },
+  );
+
+  test(
+    'a replaced subscription is not retried or reported as a failed refresh',
+    () async {
+      final remote = _Controlled()..failures.add('old');
+      final gate = remote.waiting['old'] = Completer<void>();
+      final c = await _catalog(remote, ['old']);
+      final notifier = c.read(configProvider.notifier);
+      final pending = notifier.refreshSubscriptions();
+      await remote.started.future;
+      final replaced = await notifier.replaceSubscriptionUrl(
+        'old',
+        _url('new'),
+      );
+      expect(replaced.applied, isTrue);
+      gate.complete();
+      final summary = await pending;
+      expect(summary.superseded, 1);
+      expect(summary.failed, isEmpty);
+      expect(summary.updated, 0);
+      expect(
+        c.read(configProvider).requireValue.subscriptions.single.url,
+        _url('new'),
+      );
+    },
+  );
+
+  test(
+    'a failure deleted while the next download runs drops out of the retry list',
+    () async {
+      final remote = _Controlled()..failures.add('first');
+      final gate = remote.waiting['second'] = Completer<void>();
+      final c = await _catalog(remote, ['first', 'second']);
+      final notifier = c.read(configProvider.notifier);
+      final pending = notifier.refreshSubscriptions();
+      await remote.started.future;
+      await notifier.removeSubscription('first');
+      gate.complete();
+      final summary = await pending;
+      expect(summary.failed, isEmpty);
+      expect(summary.updated, 1);
+      expect(summary.superseded, 1);
+    },
+  );
+
+  test(
+    'latest URL edit wins, background requests cannot override it',
+    () async {
+      final remote = _Controlled();
+      final gate = remote.waiting['slow'] = Completer<void>();
+      final c = await _catalog(remote, ['first', 'second']);
+      final notifier = c.read(configProvider.notifier);
+      final pending = notifier.replaceSubscriptionUrl('first', _url('slow'));
+      await remote.started.future;
+      final summary = await notifier.refreshStaleSubscriptions();
+      expect(summary.superseded, 1);
+      final changed = await notifier.replaceSubscriptionUrl(
+        'first',
+        _url('new'),
+      );
+      expect(changed.applied, isTrue);
+      gate.complete();
+      expect((await pending).applied, isFalse);
+      final staleEdit = await notifier.replaceSubscriptionUrl(
+        'first',
+        _url('stale'),
+        expectedUrl: _url('first'),
+      );
+      expect(staleEdit.applied, isFalse);
+      expect(remote.requests, ['slow', 'second', 'new']);
+      expect(
+        c.read(configProvider).requireValue.subscriptions.first.url,
+        _url('new'),
+      );
+      await expectLater(
+        notifier.replaceSubscriptionUrl('first', _url('second')),
+        throwsException,
+      );
+      expect(remote.requests, ['slow', 'second', 'new']);
+    },
+  );
+
+  test(
+    'commit checks the stored version even if the provider has not reloaded',
+    () async {
+      final remote = _Controlled();
+      final gate = remote.waiting['old'] = Completer<void>();
+      final storage = _Secure(_subscriptions(['old']));
+      final c = await _catalog(remote, [], storage: storage);
+      final notifier = c.read(configProvider.notifier);
+      final pending = notifier.refreshSubscription(
+        c.read(configProvider).requireValue.subscriptions.single,
+      );
+      await remote.started.future;
+      await ConfigRepository(secure: storage).commit((state) => ConfigState());
+      gate.complete();
+      expect((await pending).applied, isFalse);
+      expect(c.read(configProvider).requireValue.subscriptions, isEmpty);
+    },
+  );
+
+  test(
+    'batch counts actual commits and retries only still-current failures without leaking URLs',
+    () async {
+      final remote = _Controlled()
+        ..failures.addAll(['error', 'changed', 'gone']);
+      final c = await _catalog(remote, ['partial', 'error', 'changed', 'gone']);
+      final notifier = c.read(configProvider.notifier);
+      final first = await notifier.refreshSubscriptions();
+      expect(first.updated, 1);
+      expect(first.skippedConfigs, 2);
+      expect(first.failed.map((s) => s.id), ['error', 'changed', 'gone']);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      final logs = c.read(logServiceProvider).map((e) => e.message).join(' ');
+      expect(logs, contains('Проверьте адрес'));
+      expect(logs, isNot(contains('private-')));
+      expect(logs, isNot(contains('https://')));
+      expect(
+        c
+            .read(configProvider)
+            .requireValue
+            .configsBySubscription['error']!
+            .single
+            .id,
+        'error',
+      );
+
+      remote.failures.clear();
+      await notifier.replaceSubscriptionUrl('changed', _url('new'));
+      await notifier.removeSubscription('gone');
+      remote.requests.clear();
+      final retry = await notifier.refreshSubscriptions(only: first.failed);
+      expect(retry.updated, 1);
+      expect(retry.superseded, 2);
+      expect(retry.failed, isEmpty);
+      expect(remote.requests, ['error']);
+      final repeated = await notifier.refreshSubscriptions(only: first.failed);
+      expect(repeated.superseded, 3);
+      expect(remote.requests, ['error']);
+    },
+  );
+
   test(
     'unsupported and malformed lines are skipped, comments ignored',
     () async {
@@ -226,7 +522,7 @@ void main() {
     final logs = container.read(logServiceProvider);
     expect(
       logs.map((e) => e.message),
-      contains(contains('Не удалось обновить подписку «Provider»')),
+      contains(contains('Не удалось связаться с сервером')),
     );
     final state = await container.read(configProvider.future);
     expect(state.configs.single.name, 'working');

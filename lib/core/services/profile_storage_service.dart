@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/profile.dart';
 import 'settings_service.dart';
 import 'storage_secure_service.dart';
+import 'storage_queue.dart';
 
 typedef ProfileSnapshot = ({
   List<Profile> profiles,
@@ -25,14 +26,9 @@ class ProfileStorageService {
   static Profile _parse(Object? json) =>
       Profile.fromJson(json as Map<String, dynamic>, onIssue: _issues.add);
 
-  static Future<void> _tail = Future.value();
-  Future<T> _serial<T>(Future<T> Function() task) {
-    final result = _tail.then((_) => task());
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace stack) {});
-    return result;
-  }
+  static final _queue = StorageQueue();
 
-  Future<ProfileSnapshot> load() => _serial(_load);
+  Future<ProfileSnapshot> load() => _queue.run(_load);
   Future<ProfileSnapshot> _load() async {
     final raw = await _secure.readProfilesRaw();
     if (raw == null || raw.isEmpty) {
@@ -59,7 +55,7 @@ class ProfileStorageService {
 
   Future<ProfileSnapshot> commit(
     ProfileSnapshot Function(ProfileSnapshot) update,
-  ) => _serial(() async {
+  ) => _queue.run(() async {
     final old = await _load();
     final next = update(old);
     final revised = (

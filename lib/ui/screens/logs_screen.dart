@@ -28,6 +28,7 @@ class LogsScreen extends ConsumerStatefulWidget {
 class _LogsScreenState extends ConsumerState<LogsScreen> {
   final _scrollController = ScrollController();
   bool _autoScroll = true;
+  bool _clearing = false;
   // empty = all
   final Set<LogLevel> _filters = {};
 
@@ -78,11 +79,43 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
       ),
     );
     if (!mounted || confirmed != true) return;
-    ref.read(logServiceProvider.notifier).clear();
-    await ref.read(vpnProvider.notifier).clearNativeLogs();
+    setState(() => _clearing = true);
+    final logs = ref.read(logServiceProvider.notifier);
+    try {
+      await ref.read(vpnProvider.notifier).clearNativeLogs();
+      logs.clear();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось полностью очистить журнал. Повторите попытку.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _clearing = false);
+    }
   }
 
   Future<void> _exportLogs() async {
+    try {
+      await _prepareAndShareLogs();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось экспортировать журнал. Повторите попытку.',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _prepareAndShareLogs() async {
     final srcPath = await ref.read(vpnProvider.notifier).getLogFilePath();
     if (!mounted) return;
     if (srcPath == null) {
@@ -92,7 +125,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
       return;
     }
     final src = File(srcPath);
-    if (!src.existsSync() || src.lengthSync() == 0) {
+    if (!await src.exists() || await src.length() == 0) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -103,12 +136,16 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
       }
       return;
     }
-    final configs = (await ref.read(configProvider.future));
+    if (!mounted) return;
+    final configs = await ref.read(configProvider.future);
+    if (!mounted) return;
     final settings = await ref.read(settingsProvider.future);
+    if (!mounted) return;
     final mode = ref.read(vpnProvider.notifier).lastAppliedMode;
     final failure = ref.read(vpnProvider).error ?? 'нет';
     final versions = await XrayEngine().getBinaryVersions();
     final package = await PackageInfo.fromPlatform();
+    if (!mounted) return;
     final secrets = <String>[
       settings.socksUser,
       settings.socksPassword,
@@ -162,7 +199,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true) return;
     final tmp = await TemporaryExportStore.create(
       report,
       prefix: 'teapod_report_',
@@ -238,7 +275,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
         IconButton(
           style: actionStyle,
           tooltip: 'Очистить журнал',
-          onPressed: _confirmClear,
+          onPressed: _clearing ? null : _confirmClear,
           icon: const Icon(Icons.delete_sweep_rounded),
         ),
       ],

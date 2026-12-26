@@ -52,11 +52,12 @@ class VpnTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val currentState = XrayVpnService.getNativeState()
-        // "reconnecting" too: a tap must be able to stop a native reconnect cycle,
-        // not queue another connect on top of it.
-        val isDisconnect = currentState == "connected" || currentState == "connecting" ||
-            currentState == "reconnecting"
+        val policy = VpnTilePolicy.forState(XrayVpnService.getNativeState())
+        if (policy.action == TileAction.WAIT) {
+            updateTile()
+            return
+        }
+        val isDisconnect = policy.action == TileAction.DISCONNECT
 
         setIntermediateState(isDisconnect)
 
@@ -76,32 +77,15 @@ class VpnTileService : TileService() {
 
     private fun updateTile() {
         val tile = qsTile ?: return
-        val vpnState = XrayVpnService.getNativeState()
+        val policy = VpnTilePolicy.forState(XrayVpnService.getNativeState())
 
         setTileBase(tile)
-        when (vpnState) {
-            "connected" -> {
-                tile.state = Tile.STATE_ACTIVE
-                setSubtitle("Подключено")
-            }
-            "connecting", "disconnecting" -> {
-                tile.state = Tile.STATE_UNAVAILABLE
-                setSubtitle(if (vpnState == "connecting") "Подключение…" else "Отключение…")
-            }
-            "reconnecting" -> {
-                // Stays clickable: tapping cancels the reconnect (see onClick).
-                tile.state = Tile.STATE_ACTIVE
-                setSubtitle("Переподключение…")
-            }
-            "blocked" -> {
-                tile.state = Tile.STATE_INACTIVE
-                setSubtitle("Kill switch")
-            }
-            else -> {
-                tile.state = Tile.STATE_INACTIVE
-                setSubtitle(null)
-            }
+        tile.state = when (policy.action) {
+            TileAction.DISCONNECT -> Tile.STATE_ACTIVE
+            TileAction.CONNECT -> Tile.STATE_INACTIVE
+            TileAction.WAIT -> Tile.STATE_UNAVAILABLE
         }
+        setSubtitle(policy.subtitle)
         tile.updateTile()
     }
 

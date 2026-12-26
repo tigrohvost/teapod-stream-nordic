@@ -28,7 +28,9 @@ class _ServerPickerSheet extends ConsumerWidget {
     final state = ref.read(vpnProvider);
     Navigator.pop(context);
     await configs.setActiveConfig(c.id);
-    if (state.isConnected || state.isBusy) await vpn.reconnectWithNewConfig();
+    if (state.isConnected) {
+      await vpn.reconnectWithNewConfig(expectedIdentity: c.connectionIdentity);
+    }
   }
 
   @override
@@ -39,6 +41,8 @@ class _ServerPickerSheet extends ConsumerWidget {
         .maybeWhen(data: (d) => d, orElse: () => null);
     if (cs == null) return const SizedBox.shrink();
 
+    final selected = ref.watch(effectiveConfigProvider);
+    final live = ref.watch(appliedServerProvider);
     final pinned = cs.resolvedPins
         .where((e) => e.$2 != null)
         .map((e) => e.$2!)
@@ -66,7 +70,7 @@ class _ServerPickerSheet extends ConsumerWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      'select // server',
+                      'Выбор сервера',
                       style: AppTheme.mono(
                         size: 10,
                         color: t.textMuted,
@@ -107,7 +111,8 @@ class _ServerPickerSheet extends ConsumerWidget {
                       _PickerRow(
                         t: t,
                         config: c,
-                        isActive: c.id == cs.activeConfigId,
+                        isActive: c.id == selected?.id,
+                        isLive: c.id == live?.id,
                         onTap: () => _select(context, ref, c),
                       ),
                   ],
@@ -126,12 +131,14 @@ class _PickerRow extends StatelessWidget {
   final TeapodTokens t;
   final VpnConfig config;
   final bool isActive;
+  final bool isLive;
   final VoidCallback onTap;
 
   const _PickerRow({
     required this.t,
     required this.config,
     required this.isActive,
+    required this.isLive,
     required this.onTap,
   });
 
@@ -199,7 +206,16 @@ class _PickerRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  if (ping != null) ...[
+                  if (isLive) ...[
+                    const SizedBox(width: 8),
+                    Icon(
+                      Icons.check_circle_outline,
+                      color: t.accentText,
+                      size: 20,
+                      semanticLabel: 'Текущий сервер',
+                    ),
+                  ] else if (ping != null &&
+                      MediaQuery.textScalerOf(context).scale(11) <= 16) ...[
                     const SizedBox(width: 8),
                     Text(
                       'TCP ${ping}ms',

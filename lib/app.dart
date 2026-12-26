@@ -108,13 +108,22 @@ class _AppShellState extends ConsumerState<_AppShell>
     TemporaryExportStore.cleanup(olderThan: Duration.zero).ignore();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _replayImports();
-      ref.read(vpnProvider.notifier).syncNativeState();
       ref.read(vpnProvider.notifier).pingStaleConfigs();
       ref.read(geoProvider.notifier).check();
       if (_autoConnectAttempted) return;
       _autoConnectAttempted = true;
-      _tryAutoConnect();
+      _tryAutoConnect().catchError((Object _) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось подключиться автоматически. Проверьте настройки.',
+            ),
+          ),
+        );
+      });
       _scheduleUpdateCheck();
     });
 
@@ -154,16 +163,21 @@ class _AppShellState extends ConsumerState<_AppShell>
   Future<void> _tryAutoConnect() async {
     final settings = await ref.read(settingsProvider.future);
     if (!mounted || !settings.autoConnect) return;
-    final configState = await ref.read(configProvider.future);
-    if (!mounted || configState.activeConfig == null) return;
+    await ref.read(configProvider.future);
+    if (!mounted || ref.read(effectiveConfigProvider) == null) return;
+    final current = ref.read(vpnProvider);
+    if (current.isConnected || current.isBusy || current.isBlocked) return;
     // Ask the service first: on a cold UI start over a running session the
     // EventChannel replay may not have arrived yet.
-    await ref.read(vpnProvider.notifier).syncNativeState();
-    if (!mounted) {
+    final native = await ref.read(vpnProvider.notifier).syncNativeState();
+    if (!mounted ||
+        native == null ||
+        ref.read(settingsProvider).asData?.value.autoConnect != true ||
+        ref.read(effectiveConfigProvider) == null) {
       return;
     }
     final vpnState = ref.read(vpnProvider);
-    if (!vpnState.isConnected && !vpnState.isBusy) {
+    if (!vpnState.isConnected && !vpnState.isBusy && !vpnState.isBlocked) {
       await ref.read(vpnProvider.notifier).connect();
     }
   }
@@ -229,8 +243,8 @@ class _AppShellState extends ConsumerState<_AppShell>
         data: (d) => d.configs.map((c) => c.id).toSet(),
         orElse: () => null,
       );
-      if (prevIds == null || nextIds == null) return;
-      if (nextIds.difference(prevIds).isNotEmpty) {
+      if (nextIds == null) return;
+      if (nextIds.difference(prevIds ?? const <String>{}).isNotEmpty) {
         ref.read(vpnProvider.notifier).pingStaleConfigs();
       }
     });

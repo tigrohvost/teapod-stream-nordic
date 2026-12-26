@@ -51,6 +51,10 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<TeapodTokens>()!;
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(12) > 15 ||
+        MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return Scaffold(
       body: SafeArea(
@@ -59,80 +63,102 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
           children: [
             // ── Header strip ──────────────────────────────────────
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 8 : 16,
+                vertical: 4,
+              ),
               decoration: BoxDecoration(
                 border: Border(bottom: BorderSide(color: t.line)),
               ),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    'teapod.stream // add',
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
+                  if (compact)
+                    IconButton(
+                      tooltip: 'Назад',
+                      onPressed: () => Navigator.maybePop(context),
+                      icon: const Icon(Icons.arrow_back),
+                    ),
+                  Expanded(
+                    child: Text(
+                      compact ? 'Импорт' : 'teapod.stream // add',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: compact
+                          ? AppTheme.sans(
+                              size: 16,
+                              color: t.text,
+                              weight: FontWeight.w600,
+                            )
+                          : AppTheme.mono(
+                              size: 10,
+                              color: t.textMuted,
+                              letterSpacing: 1,
+                            ),
                     ),
                   ),
-                  GestureDetector(
-                    onTap: _openQrScan,
-                    child: Container(
-                      width: 28,
-                      height: 28,
-                      decoration: BoxDecoration(
-                        border: Border.all(color: t.line),
-                      ),
-                      child: Icon(
-                        Icons.qr_code_scanner_rounded,
-                        size: 14,
-                        color: t.textDim,
-                      ),
+                  IconButton(
+                    tooltip: 'Сканировать QR-код',
+                    onPressed: _loading ? null : _openQrScan,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size.square(48),
+                      foregroundColor: t.accentText,
                     ),
+                    icon: const Icon(Icons.qr_code_scanner_rounded),
                   ),
                 ],
               ),
             ),
-            BreadcrumbBar(t: t, parent: 'configs', current: 'add'),
-            // ── Hero panel ────────────────────────────────────────
-            Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: t.line)),
-              ),
-              child: Stack(
+            // Keep the input at the same ListView index when the keyboard
+            // hides this panel so the focused editor is not recreated.
+            if (compact)
+              const SizedBox.shrink()
+            else
+              Column(
                 children: [
-                  _CornerTicks(t: t),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                  BreadcrumbBar(t: t, parent: 'configs', current: 'add'),
+                  // ── Hero panel ────────────────────────────────────────
+                  Container(
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: t.line)),
+                    ),
+                    child: Stack(
                       children: [
-                        Text(
-                          'КОНФИГУРАЦИЯ · НОВЫЙ ПРОФИЛЬ',
-                          style: AppTheme.mono(
-                            size: 10,
-                            color: t.textMuted,
-                            letterSpacing: 1.5,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'ADD CONFIG',
-                          style: AppTheme.sans(
-                            size: 30,
-                            weight: FontWeight.w500,
-                            color: t.text,
-                            letterSpacing: -1,
-                            height: 1,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'vless · vmess · trojan · ss · hy2 · subscription',
-                          style: AppTheme.mono(
-                            size: 11,
-                            color: t.textDim,
-                            letterSpacing: 0.5,
+                        _CornerTicks(t: t),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'КОНФИГУРАЦИЯ · НОВЫЙ ПРОФИЛЬ',
+                                style: AppTheme.mono(
+                                  size: 10,
+                                  color: t.textMuted,
+                                  letterSpacing: 1.5,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                'ADD CONFIG',
+                                style: AppTheme.sans(
+                                  size: 30,
+                                  weight: FontWeight.w500,
+                                  color: t.text,
+                                  letterSpacing: -1,
+                                  height: 1,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                'vless · vmess · trojan · ss · hy2 · subscription',
+                                style: AppTheme.mono(
+                                  size: 11,
+                                  color: t.textDim,
+                                  letterSpacing: 0.5,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -140,7 +166,6 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
                   ),
                 ],
               ),
-            ),
             // ── Body ─────────────────────────────────────────────
             SizedBox(
               child: _loading
@@ -151,7 +176,7 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
                       ),
                     )
                   : Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
+                      padding: EdgeInsets.all(compact ? 12 : 20),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -165,11 +190,13 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
                               autocorrect: false,
                               enableSuggestions: false,
                               keyboardType: TextInputType.url,
-                              maxLines: 6,
+                              maxLines: compact ? 3 : 6,
                               style: AppTheme.mono(size: 12, color: t.text),
                               decoration: InputDecoration(
-                                hintText:
-                                    'vless://uuid@host:port?...\nvmess://base64\ntrojan://pass@host:port\nhttps://example.com/sub',
+                                hintText: compact
+                                    ? 'Вставьте ссылку на сервер или подписку'
+                                    : 'vless://uuid@host:port?...\nvmess://base64\ntrojan://pass@host:port\nhttps://example.com/sub',
+                                hintMaxLines: compact ? 3 : 6,
                                 hintStyle: AppTheme.mono(
                                   size: 11,
                                   color: t.textMuted,
@@ -211,7 +238,6 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
                                           color: t.accentText,
                                           letterSpacing: 0.5,
                                         ),
-                                        overflow: TextOverflow.ellipsis,
                                       ),
                                     ),
                                   ],
@@ -271,6 +297,7 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
   }
 
   void _openQrScan() {
+    FocusScope.of(context).unfocus();
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const QrScanScreen()),
@@ -336,6 +363,7 @@ class _AddConfigScreenState extends ConsumerState<AddConfigScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: t.bgElev,
+        scrollable: true,
         title: Text(
           'Ненадёжный сертификат',
           style: AppTheme.sans(size: 16, color: t.text),

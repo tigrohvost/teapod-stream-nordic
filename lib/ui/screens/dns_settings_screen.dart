@@ -2,43 +2,66 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models/dns_config.dart';
 import '../../core/services/settings_service.dart';
+import '../../providers/profile_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
+import '../widgets/hero_panel.dart';
 import '../widgets/settings_shared.dart';
 
-class DnsSettingsScreen extends ConsumerStatefulWidget {
+class DnsSettingsScreen extends ConsumerWidget {
   const DnsSettingsScreen({super.key});
 
   @override
-  ConsumerState<DnsSettingsScreen> createState() => _DnsSettingsScreenState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final profile = ref.watch(profileProvider);
+    final settings = ref.watch(settingsProvider);
+    if (profile.hasError || settings.hasError) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('DNS')),
+        body: const Center(child: Text('Не удалось загрузить настройки')),
+      );
+    }
+    if (profile.isLoading || settings.isLoading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final active = profile.requireValue;
+    return _DnsEditor(
+      // Never carry an unsaved DNS draft into another profile.
+      key: ValueKey((active.activeProfileId, active.isReadonly)),
+      profileId: active.activeProfileId,
+      locked: active.isReadonly,
+      settings: settings.requireValue,
+    );
+  }
 }
 
-class _DnsSettingsScreenState extends ConsumerState<DnsSettingsScreen> {
-  late String _selectedPreset;
-  late DnsType _customType;
-  late TextEditingController _customCtrl;
-  late DnsMode _dnsMode;
-  late DnsQueryStrategy _strategy;
+class _DnsEditor extends ConsumerStatefulWidget {
+  final AppSettings settings;
+  final String profileId;
+  final bool locked;
+
+  const _DnsEditor({
+    super.key,
+    required this.settings,
+    required this.profileId,
+    required this.locked,
+  });
 
   @override
-  void initState() {
-    super.initState();
-    final s =
-        ref
-            .read(settingsProvider)
-            .maybeWhen(data: (d) => d, orElse: () => null) ??
-        const AppSettings();
-    _selectedPreset = s.dnsPreset;
-    _customType = s.customDnsType == 'doh'
-        ? DnsType.doh
-        : s.customDnsType == 'dot'
-        ? DnsType.dot
-        : DnsType.udp;
-    _customCtrl = TextEditingController(text: s.customDnsAddress);
-    _dnsMode = s.dnsMode;
-    _strategy = s.dnsQueryStrategy;
-  }
+  ConsumerState<_DnsEditor> createState() => _DnsEditorState();
+}
+
+class _DnsEditorState extends ConsumerState<_DnsEditor> {
+  late String _selectedPreset = widget.settings.dnsPreset;
+  late String _customType = widget.settings.customDnsType;
+  late final _customCtrl = TextEditingController(
+    text: widget.settings.customDnsAddress,
+  );
+  late DnsMode _dnsMode = widget.settings.dnsMode;
+  late DnsQueryStrategy _strategy = widget.settings.dnsQueryStrategy;
+  bool _saving = false;
+  String? _addressError;
 
   @override
   void dispose() {
@@ -46,462 +69,154 @@ class _DnsSettingsScreenState extends ConsumerState<DnsSettingsScreen> {
     super.dispose();
   }
 
-  void _save() {
-    final s = ref
-        .read(settingsProvider)
-        .maybeWhen(data: (d) => d, orElse: () => null);
-    if (s != null) {
-      ref
-          .read(settingsProvider.notifier)
-          .save(
-            s.copyWith(
-              dnsPreset: _selectedPreset,
-              customDnsAddress: _customCtrl.text.trim().isEmpty
-                  ? '1.1.1.1'
-                  : _customCtrl.text.trim(),
-              customDnsType: _customType.name,
-              dnsMode: _dnsMode,
-              dnsQueryStrategy: _strategy,
-            ),
-          );
+  Future<void> _save() async {
+    if (widget.locked || _saving) return;
+    final address = _customCtrl.text.trim();
+    if (_selectedPreset == 'custom' && address.isEmpty) {
+      setState(() => _addressError = 'Введите адрес DNS-сервера');
+      return;
     }
-    Navigator.pop(context);
+    setState(() => _saving = true);
+    final saved = await saveProfileSettings(
+      context,
+      ref,
+      widget.profileId,
+      (s) => s.copyWith(
+        dnsPreset: _selectedPreset,
+        customDnsAddress: address.isEmpty ? s.customDnsAddress : address,
+        customDnsType: _customType,
+        dnsMode: _dnsMode,
+        dnsQueryStrategy: _strategy,
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (saved && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.pop(context);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<TeapodTokens>()!;
-    final isCustom = _selectedPreset == 'custom';
     final currentLabel =
         DnsServerConfig.presets.firstWhere(
               (p) => p['value'] == _selectedPreset,
               orElse: () => {'label': _selectedPreset},
             )['label']
-            as String? ??
-        _selectedPreset;
-
+            as String;
     return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            // ── Header strip ──────────────────────────────────
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: t.line)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'teapod.stream // dns',
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                  Text(
-                    currentLabel.toLowerCase(),
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ],
+      appBar: AppBar(
+        title: const Text('DNS'),
+        actions: [
+          if (!widget.locked)
+            TextButton(
+              onPressed: _saving ? null : _save,
+              child: Text(
+                _saving ? 'Сохранение…' : 'Сохранить',
+                style: AppTheme.sans(size: 15, color: t.accentText),
               ),
             ),
-            // ── Breadcrumb + save ─────────────────────────────
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 9),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: t.lineSoft)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  GestureDetector(
-                    onTap: () => Navigator.pop(context),
-                    child: Row(
-                      children: [
-                        Text(
-                          '‹',
-                          style: AppTheme.mono(size: 12, color: t.textMuted),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'config',
-                          style: AppTheme.mono(
-                            size: 10,
-                            color: t.textMuted,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '/',
-                          style: AppTheme.mono(size: 10, color: t.textMuted),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'dns',
-                          style: AppTheme.mono(
-                            size: 10,
-                            color: t.text,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  GestureDetector(
-                    onTap: _save,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 6,
-                      ),
-                      color: t.accent,
-                      child: Text(
-                        'СОХРАНИТЬ',
-                        style: AppTheme.mono(
-                          size: 10,
-                          color: t.bg,
-                          letterSpacing: 1,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            // ── Hero ──────────────────────────────────────────
-            Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: t.line)),
-              ),
-              child: Stack(
-                children: [
-                  SetCornerTicks(t: t, color: t.textMuted),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'НАСТРОЙКИ · DNS РЕЗОЛВЕР',
-                          style: AppTheme.mono(
-                            size: 10,
-                            color: t.textMuted,
-                            letterSpacing: 1.5,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'DNS',
-                          style: AppTheme.sans(
-                            size: 30,
-                            weight: FontWeight.w500,
-                            color: t.text,
-                            letterSpacing: -1,
-                            height: 1,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          currentLabel,
-                          style: AppTheme.mono(
-                            size: 11,
-                            color: t.textDim,
-                            letterSpacing: 0.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            // ── Preset list ───────────────────────────────────
-            Expanded(
-              child: ListView(
-                padding: EdgeInsets.zero,
-                children: [
-                  SetSectionHeader(t: t, addr: '0x05', label: 'mode'),
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-                    decoration: BoxDecoration(
-                      border: Border(bottom: BorderSide(color: t.lineSoft)),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Режим DNS',
-                              style: AppTheme.sans(size: 14, color: t.text),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              _dnsMode == DnsMode.proxy
-                                  ? 'через VPN-туннель'
-                                  : 'напрямую',
-                              style: AppTheme.mono(
-                                size: 10,
-                                color: t.textMuted,
-                                letterSpacing: 0.5,
-                              ),
-                            ),
-                          ],
-                        ),
-                        SetSegSquare(
-                          t: t,
-                          value: _dnsMode == DnsMode.proxy ? 'proxy' : 'direct',
-                          opts: const [('proxy', 'VPN'), ('direct', 'DIRECT')],
-                          onChanged: (v) => setState(
-                            () => _dnsMode = v == 'proxy'
-                                ? DnsMode.proxy
-                                : DnsMode.direct,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-                    decoration: BoxDecoration(
-                      border: Border(bottom: BorderSide(color: t.lineSoft)),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'DNS стратегия',
-                              style: AppTheme.sans(size: 14, color: t.text),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              'IP-версия для DNS-запросов',
-                              style: AppTheme.mono(
-                                size: 10,
-                                color: t.textMuted,
-                                letterSpacing: 0.5,
-                              ),
-                            ),
-                          ],
-                        ),
-                        SetSegSquare(
-                          t: t,
-                          value: _strategy.name,
-                          opts: const [
-                            ('ipv4Only', 'IPv4'),
-                            ('ipv6Only', 'IPv6'),
-                            ('auto', 'AUTO'),
-                          ],
-                          onChanged: (v) => setState(
-                            () => _strategy = DnsQueryStrategy.values
-                                .firstWhere((e) => e.name == v),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  SetSectionHeader(t: t, addr: '0x10', label: 'preset'),
-                  for (final p in DnsServerConfig.presets)
-                    _DnsPresetRow(
-                      t: t,
-                      label: p['label'] as String,
-                      value: p['value'] as String,
-                      selected: _selectedPreset == p['value'],
-                      onTap: () => setState(
-                        () => _selectedPreset = p['value'] as String,
-                      ),
-                    ),
-                  if (isCustom) ...[
-                    SetSectionHeader(
-                      t: t,
-                      addr: '0x20',
-                      label: 'custom server',
-                    ),
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-                      decoration: BoxDecoration(
-                        border: Border(bottom: BorderSide(color: t.lineSoft)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'ТИП ПРОТОКОЛА',
-                            style: AppTheme.mono(
-                              size: 10,
-                              color: t.textMuted,
-                              letterSpacing: 1,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            decoration: BoxDecoration(
-                              border: Border.all(color: t.line),
-                            ),
-                            child: Row(
-                              children: [
-                                for (final (type, lab) in [
-                                  (DnsType.udp, 'UDP'),
-                                  (DnsType.doh, 'DOH'),
-                                  (DnsType.dot, 'DOT'),
-                                ])
-                                  Expanded(
-                                    child: GestureDetector(
-                                      onTap: () =>
-                                          setState(() => _customType = type),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          vertical: 10,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: _customType == type
-                                              ? t.accentSoft
-                                              : Colors.transparent,
-                                          border: Border(
-                                            right: type != DnsType.dot
-                                                ? BorderSide(color: t.line)
-                                                : BorderSide.none,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          lab,
-                                          textAlign: TextAlign.center,
-                                          style: AppTheme.mono(
-                                            size: 11,
-                                            color: _customType == type
-                                                ? t.accentText
-                                                : t.textDim,
-                                            letterSpacing: 1,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-                      decoration: BoxDecoration(
-                        border: Border(bottom: BorderSide(color: t.line)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'АДРЕС СЕРВЕРА',
-                            style: AppTheme.mono(
-                              size: 10,
-                              color: t.textMuted,
-                              letterSpacing: 1,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          TextField(
-                            controller: _customCtrl,
-                            style: AppTheme.mono(size: 13, color: t.text),
-                            onChanged: (_) => setState(() {}),
-                            decoration: InputDecoration(
-                              hintText: _customType == DnsType.doh
-                                  ? 'https://1.1.1.1/dns-query'
-                                  : '1.1.1.1',
-                              hintStyle: AppTheme.mono(
-                                size: 12,
-                                color: t.textMuted,
-                              ),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              isDense: true,
-                              enabledBorder: OutlineInputBorder(
-                                borderSide: BorderSide(color: t.line),
-                                borderRadius: BorderRadius.zero,
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderSide: BorderSide(color: t.accent),
-                                borderRadius: BorderRadius.zero,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 32),
-                ],
-              ),
-            ),
-          ],
-        ),
+        ],
       ),
-    );
-  }
-}
-
-class _DnsPresetRow extends StatelessWidget {
-  final TeapodTokens t;
-  final String label;
-  final String value;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _DnsPresetRow({
-    required this.t,
-    required this.label,
-    required this.value,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: t.lineSoft)),
-        ),
-        child: Row(
+      body: SafeArea(
+        child: ListView(
+          padding: EdgeInsets.zero,
           children: [
-            Container(
-              width: 18,
-              height: 18,
-              decoration: BoxDecoration(
-                border: Border.all(color: selected ? t.accent : t.line),
-                color: selected ? t.accent : Colors.transparent,
-              ),
-              child: selected ? Icon(Icons.check, size: 12, color: t.bg) : null,
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Text(label, style: AppTheme.sans(size: 14, color: t.text)),
-            ),
-            Text(
-              value,
-              style: AppTheme.mono(
-                size: 10,
-                color: t.textMuted,
-                letterSpacing: 0.5,
+            if (widget.locked) const ReadonlyProfileNotice(),
+            HeroPanel(t: t, tagline: 'НАСТРОЙКИ · DNS', title: currentLabel),
+            SetSectionHeader(t: t, addr: '0x05', label: 'mode'),
+            SetInlineField(
+              t: t,
+              label: 'Режим DNS',
+              child: SetSegSquare(
+                t: t,
+                value: _dnsMode.name,
+                locked: widget.locked,
+                opts: const [('proxy', 'VPN'), ('direct', 'Напрямую')],
+                onChanged: (v) =>
+                    setState(() => _dnsMode = DnsMode.values.byName(v)),
               ),
             ),
+            SetInlineField(
+              t: t,
+              label: 'Версия IP для DNS-запросов',
+              child: SetSegSquare(
+                t: t,
+                value: _strategy.name,
+                locked: widget.locked,
+                opts: const [
+                  ('ipv4Only', 'IPv4'),
+                  ('ipv6Only', 'IPv6'),
+                  ('auto', 'Авто'),
+                ],
+                onChanged: (v) => setState(
+                  () => _strategy = DnsQueryStrategy.values.byName(v),
+                ),
+              ),
+            ),
+            SetSectionHeader(t: t, addr: '0x10', label: 'preset'),
+            for (final p in DnsServerConfig.presets)
+              ListTile(
+                enabled: !widget.locked && !_saving,
+                selected: _selectedPreset == p['value'],
+                selectedTileColor: t.accentFade,
+                leading: Icon(
+                  _selectedPreset == p['value']
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  color: _selectedPreset == p['value']
+                      ? t.accentText
+                      : t.textDim,
+                ),
+                title: Text(
+                  p['label'] as String,
+                  style: AppTheme.sans(size: 14, color: t.text),
+                ),
+                onTap: () =>
+                    setState(() => _selectedPreset = p['value'] as String),
+              ),
+            if (_selectedPreset == 'custom') ...[
+              SetSectionHeader(t: t, addr: '0x20', label: 'custom'),
+              SetInlineField(
+                t: t,
+                label: 'Протокол',
+                child: SetSegSquare(
+                  t: t,
+                  value: _customType,
+                  locked: widget.locked,
+                  opts: const [('udp', 'UDP'), ('doh', 'DoH'), ('dot', 'DoT')],
+                  onChanged: (v) => setState(() => _customType = v),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: TextField(
+                  controller: _customCtrl,
+                  readOnly: widget.locked || _saving,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  style: AppTheme.mono(size: 13, color: t.text),
+                  onChanged: (_) {
+                    if (_addressError != null) {
+                      setState(() => _addressError = null);
+                    }
+                  },
+                  decoration: InputDecoration(
+                    labelText: 'Адрес сервера',
+                    errorText: _addressError,
+                    errorMaxLines: 2,
+                    hintText: _customType == 'doh'
+                        ? 'https://1.1.1.1/dns-query'
+                        : '1.1.1.1',
+                    border: const OutlineInputBorder(
+                      borderRadius: BorderRadius.zero,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 32),
           ],
         ),
       ),

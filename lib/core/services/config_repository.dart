@@ -3,6 +3,7 @@ import 'package:crypto/crypto.dart';
 import '../models/config_state.dart';
 import 'config_storage_service.dart';
 import 'storage_secure_service.dart';
+import 'storage_queue.dart';
 
 /// Serializes the whole read/modify/write transaction, across repository users.
 /// One Keystore-backed value contains configs, subscription metadata and selection.
@@ -13,7 +14,7 @@ import 'storage_secure_service.dart';
 class ConfigRepository {
   final StorageSecureService secure;
   final ConfigStorageService legacy;
-  static Future<void> _tail = Future.value();
+  static final _queue = StorageQueue();
   String? _recoveryNotice;
 
   /// Set while the v1.6.6 keys could not be read; the next successful read
@@ -25,12 +26,6 @@ class ConfigRepository {
     : secure = secure ?? StorageSecureService(),
       legacy = legacy ?? ConfigStorageService();
 
-  Future<T> _serial<T>(Future<T> Function() operation) {
-    final next = _tail.then((_) => operation());
-    _tail = next.then<void>((_) {}, onError: (Object _, StackTrace stack) {});
-    return next;
-  }
-
   /// A one-shot, user-facing description of the last recovery, if any.
   String? takeRecoveryNotice() {
     final notice = _recoveryNotice;
@@ -38,7 +33,7 @@ class ConfigRepository {
     return notice;
   }
 
-  Future<ConfigState> load() => _serial(_load);
+  Future<ConfigState> load() => _queue.run(_load);
 
   Future<ConfigState> _load() async {
     String? encoded;
@@ -187,7 +182,7 @@ class ConfigRepository {
   }
 
   Future<ConfigState> commit(ConfigState Function(ConfigState) update) =>
-      _serial(() async {
+      _queue.run(() async {
         final current = await _load();
         if (_readFailed) {
           // Writing now could replace data that is only temporarily unreadable.

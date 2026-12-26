@@ -6,7 +6,6 @@ import '../../providers/profile_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
-import '../widgets/breadcrumb_bar.dart';
 import '../widgets/hero_panel.dart';
 import '../widgets/reconnect_banner.dart';
 import '../widgets/settings_shared.dart';
@@ -21,44 +20,40 @@ class NetworkSettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
-  TextEditingController? _socksPortCtrl;
-  TextEditingController? _socksUserCtrl;
-  TextEditingController? _socksPasswordCtrl;
-  TextEditingController? _mtuCtrl;
-  TextEditingController? _obsCtrl;
+  final _socksUserCtrl = TextEditingController();
+  final _socksPasswordCtrl = TextEditingController();
+  String? _profileId;
 
-  void _ensureControllers(AppSettings s) {
-    _socksPortCtrl ??= TextEditingController(text: s.socksPort.toString());
-    _socksUserCtrl ??= TextEditingController(text: s.socksUser);
-    _socksPasswordCtrl ??= TextEditingController(text: s.socksPassword);
-    _mtuCtrl ??= TextEditingController(text: s.mtu.toString());
-    _obsCtrl ??= TextEditingController(text: s.obsProbeIntervalSec.toString());
+  void _syncControllers(String? profileId, AppSettings settings) {
+    if (_profileId == profileId) return;
+    _profileId = profileId;
+    _socksUserCtrl.text = settings.socksUser;
+    _socksPasswordCtrl.text = settings.socksPassword;
   }
 
   @override
   void dispose() {
-    _socksPortCtrl?.dispose();
-    _socksUserCtrl?.dispose();
-    _socksPasswordCtrl?.dispose();
-    _mtuCtrl?.dispose();
-    _obsCtrl?.dispose();
+    _socksUserCtrl.dispose();
+    _socksPasswordCtrl.dispose();
     super.dispose();
   }
-
-  void _update(AppSettings s) => ref.read(settingsProvider.notifier).save(s);
 
   static String _fpLabel(TlsFingerprint fp) =>
       fp == TlsFingerprint.defaultFp ? 'DEFAULT' : fp.name.toUpperCase();
 
-  void _showFingerprintPicker(BuildContext context, AppSettings s) {
+  void _showFingerprintPicker(
+    BuildContext context,
+    AppSettings s,
+    String? profileId,
+  ) {
     final t = Theme.of(context).extension<TeapodTokens>()!;
     showModalBottomSheet(
       context: context,
       backgroundColor: t.bg,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
@@ -81,7 +76,12 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
             for (final fp in TlsFingerprint.values)
               InkWell(
                 onTap: () {
-                  _update(s.copyWith(tlsFingerprint: fp));
+                  saveProfileSettings(
+                    context,
+                    ref,
+                    profileId,
+                    (current) => current.copyWith(tlsFingerprint: fp),
+                  );
                   Navigator.pop(ctx);
                 },
                 child: Container(
@@ -126,7 +126,10 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
     final profileState = ref
         .watch(profileProvider)
         .maybeWhen(data: (d) => d, orElse: () => null);
-    final locked = profileState?.isReadonly ?? false;
+    final profileId = profileState?.activeProfileId;
+    final locked = profileState?.isReadonly ?? true;
+    Future<bool> update(AppSettings Function(AppSettings) edit) =>
+        saveProfileSettings(context, ref, profileId, edit);
     final managed = ref.watch(effectiveConfigProvider)?.rawXrayConfig != null;
 
     return Scaffold(
@@ -141,53 +144,43 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
               style: AppTheme.mono(size: 12, color: t.danger),
             ),
           ),
+          skipLoadingOnRefresh: false,
           data: (s) {
-            _ensureControllers(s);
+            _syncControllers(profileId, s);
             return Column(
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    border: Border(bottom: BorderSide(color: t.line)),
-                  ),
-                  child: Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    spacing: 16,
-                    runSpacing: 4,
-                    children: [
-                      Text(
-                        'teapod.stream // network',
-                        style: AppTheme.mono(
-                          size: 10,
-                          color: t.textMuted,
-                          letterSpacing: 1,
+                Row(
+                  children: [
+                    const BackButton(),
+                    Expanded(
+                      child: Text(
+                        'Сеть',
+                        style: AppTheme.sans(
+                          size: 18,
+                          color: t.text,
+                          weight: FontWeight.w600,
                         ),
                       ),
-                      Text(
-                        'socks [${s.randomPort ? 'rnd' : s.socksPort}]',
-                        style: AppTheme.mono(
-                          size: 10,
-                          color: t.textMuted,
-                          letterSpacing: 1,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                BreadcrumbBar(t: t, parent: 'settings', current: 'network'),
-                HeroPanel(
-                  t: t,
-                  tagline: 'СЕТЬ · SOCKS · TUN',
-                  title: 'NETWORK',
+                    ),
+                    Text(
+                      'SOCKS ${s.randomPort ? 'rnd' : s.socksPort}',
+                      style: AppTheme.mono(size: 12, color: t.textMuted),
+                    ),
+                    const SizedBox(width: 16),
+                  ],
                 ),
                 const ReconnectBanner(),
                 Expanded(
                   child: ListView(
+                    key: ValueKey(profileId),
                     padding: EdgeInsets.zero,
                     children: [
+                      if (locked) const ReadonlyProfileNotice(),
+                      HeroPanel(
+                        t: t,
+                        tagline: 'СЕТЬ · SOCKS · TUN',
+                        title: 'NETWORK',
+                      ),
                       SetSectionHeader(t: t, addr: '0x31', label: 'socks'),
                       SetRowToggle(
                         t: t,
@@ -195,7 +188,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         hint: 'Случайный SOCKS порт при каждом подключении',
                         value: s.randomPort,
                         locked: locked,
-                        onChange: (v) => _update(s.copyWith(randomPort: v)),
+                        onChange: (v) =>
+                            update((s) => s.copyWith(randomPort: v)),
                       ),
                       if (!s.randomPort)
                         SetInlineField(
@@ -203,20 +197,15 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                           label: 'SOCKS5 порт',
                           locked: locked,
                           child: SetNumField(
+                            key: const ValueKey('socksPort'),
                             t: t,
-                            controller: _socksPortCtrl!,
                             enabled: !locked,
-                            hint: '10808',
-                            onChanged: (v) {
-                              final socks = int.tryParse(v);
-                              if (socks != null) {
-                                _update(
-                                  s.copyWith(
-                                    socksPort: socks.clamp(1024, 65535),
-                                  ),
-                                );
-                              }
-                            },
+                            value: s.socksPort,
+                            minimum: 1024,
+                            maximum: 65535,
+                            onSave: (number) => update(
+                              (current) => current.copyWith(socksPort: number),
+                            ),
                           ),
                         ),
                       SetRowToggle(
@@ -226,7 +215,7 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         value: s.randomCredentials,
                         locked: locked,
                         onChange: (v) =>
-                            _update(s.copyWith(randomCredentials: v)),
+                            update((s) => s.copyWith(randomCredentials: v)),
                       ),
                       if (!s.randomCredentials) ...[
                         SetInlineField(
@@ -234,13 +223,13 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                           label: 'Логин SOCKS',
                           locked: locked,
                           child: SetCredField(
-                            controller: _socksUserCtrl!,
+                            controller: _socksUserCtrl,
                             enabled: !locked,
                             hint: 'без пароля',
-                            onChanged: (_) => _update(
-                              s.copyWith(
-                                socksUser: _socksUserCtrl!.text,
-                                socksPassword: _socksPasswordCtrl!.text,
+                            onChanged: (_) => update(
+                              (s) => s.copyWith(
+                                socksUser: _socksUserCtrl.text,
+                                socksPassword: _socksPasswordCtrl.text,
                               ),
                             ),
                             t: t,
@@ -251,14 +240,14 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                           label: 'Пароль SOCKS',
                           locked: locked,
                           child: SetCredField(
-                            controller: _socksPasswordCtrl!,
+                            controller: _socksPasswordCtrl,
                             enabled: !locked,
                             hint: 'без пароля',
                             obscureText: true,
-                            onChanged: (_) => _update(
-                              s.copyWith(
-                                socksUser: _socksUserCtrl!.text,
-                                socksPassword: _socksPasswordCtrl!.text,
+                            onChanged: (_) => update(
+                              (s) => s.copyWith(
+                                socksUser: _socksUserCtrl.text,
+                                socksPassword: _socksPasswordCtrl.text,
                               ),
                             ),
                             t: t,
@@ -271,7 +260,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         hint: 'Запустить SOCKS прокси без VPN-туннеля',
                         value: s.proxyOnly,
                         locked: locked,
-                        onChange: (v) => _update(s.copyWith(proxyOnly: v)),
+                        onChange: (v) =>
+                            update((s) => s.copyWith(proxyOnly: v)),
                       ),
                       SetSectionHeader(t: t, addr: '0x32', label: 'traffic'),
                       SetRowToggle(
@@ -280,7 +270,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         hint: 'Разрешить UDP-трафик через SOCKS',
                         value: s.enableUdp,
                         locked: locked,
-                        onChange: (v) => _update(s.copyWith(enableUdp: v)),
+                        onChange: (v) =>
+                            update((s) => s.copyWith(enableUdp: v)),
                       ),
                       SetRowToggle(
                         t: t,
@@ -288,7 +279,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         hint: 'Разрешить ping-запросы через туннель',
                         value: s.allowIcmp,
                         locked: locked,
-                        onChange: (v) => _update(s.copyWith(allowIcmp: v)),
+                        onChange: (v) =>
+                            update((s) => s.copyWith(allowIcmp: v)),
                       ),
                       SetRowToggle(
                         t: t,
@@ -297,7 +289,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                             'TUN отвечает на UDP 443 ICMP-ом "порт недоступен": браузер мгновенно падает на TCP вместо ожидания QUIC-таймаута (~55с). Трафик из устройства не уходит.',
                         value: s.blockQuic,
                         locked: locked,
-                        onChange: (v) => _update(s.copyWith(blockQuic: v)),
+                        onChange: (v) =>
+                            update((s) => s.copyWith(blockQuic: v)),
                       ),
                       // TLS fingerprint (uTLS) override
                       Container(
@@ -339,7 +332,11 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                                   ? null
                                   : locked
                                   ? () => showReadonlySnack(context)
-                                  : () => _showFingerprintPicker(context, s),
+                                  : () => _showFingerprintPicker(
+                                      context,
+                                      s,
+                                      profileId,
+                                    ),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
@@ -365,11 +362,11 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         t: t,
                         title: 'Показывать внешний IP',
                         hint:
-                            'HTTPS-запрос к country.is через подключённый прокси',
+                            'Адрес определяет country.is через прокси. Сбой проверки не меняет статус подключения.',
                         value: s.ipLookupEnabled,
                         locked: locked,
                         onChange: (v) =>
-                            _update(s.copyWith(ipLookupEnabled: v)),
+                            update((s) => s.copyWith(ipLookupEnabled: v)),
                       ),
                       SetSectionHeader(t: t, addr: '0x33', label: 'tun'),
                       if (!s.proxyOnly)
@@ -380,7 +377,8 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                               'Добавить IPv6-адрес на TUN-интерфейс. Включайте только если VPN-сервер имеет IPv6: иначе приложения с IPv6-адресами (Telegram) зависают. При выключении IPv6 блокируется системой без утечек — приложения мгновенно переходят на IPv4.',
                           value: s.ipv6Enabled,
                           locked: locked,
-                          onChange: (v) => _update(s.copyWith(ipv6Enabled: v)),
+                          onChange: (v) =>
+                              update((s) => s.copyWith(ipv6Enabled: v)),
                         ),
                       if (!s.proxyOnly)
                         SetInlineField(
@@ -388,16 +386,15 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                           label: 'MTU',
                           locked: locked,
                           child: SetNumField(
+                            key: const ValueKey('mtu'),
                             t: t,
-                            controller: _mtuCtrl!,
                             enabled: !locked,
-                            hint: '1500',
-                            onChanged: (v) {
-                              final mtu = int.tryParse(v);
-                              if (mtu != null) {
-                                _update(s.copyWith(mtu: mtu.clamp(576, 9000)));
-                              }
-                            },
+                            value: s.mtu,
+                            minimum: 576,
+                            maximum: 9000,
+                            onSave: (number) => update(
+                              (current) => current.copyWith(mtu: number),
+                            ),
                           ),
                         ),
                       SetInlineField(
@@ -405,20 +402,16 @@ class _NetworkSettingsScreenState extends ConsumerState<NetworkSettingsScreen> {
                         label: 'Observatory мин. интервал, сек',
                         locked: locked,
                         child: SetNumField(
+                          key: const ValueKey('obsProbeIntervalSec'),
                           t: t,
-                          controller: _obsCtrl!,
                           enabled: !locked,
-                          hint: '600',
-                          onChanged: (v) {
-                            final sec = int.tryParse(v);
-                            if (sec != null) {
-                              _update(
-                                s.copyWith(
-                                  obsProbeIntervalSec: sec.clamp(0, 86400),
-                                ),
-                              );
-                            }
-                          },
+                          value: s.obsProbeIntervalSec,
+                          minimum: 0,
+                          maximum: 86400,
+                          onSave: (number) => update(
+                            (current) =>
+                                current.copyWith(obsProbeIntervalSec: number),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 32),

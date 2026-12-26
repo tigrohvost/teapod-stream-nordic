@@ -14,6 +14,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.InetSocketAddress
 
 class MainActivity : FlutterActivity() {
@@ -232,29 +233,32 @@ class MainActivity : FlutterActivity() {
                         result.success(teapodcore.Teapodcore.getTunDiagnostics())
                     }
 
-                    "getLogs" -> {
+                    "getLogs", "clearLogs" -> {
+                        val reading = call.method == "getLogs"
                         Thread {
-                            val lines = synchronized(XrayVpnService.LOG_FILE_LOCK) {
-                                listOf(XrayVpnService.LOG_PREV_FILE_NAME, XrayVpnService.LOG_FILE_NAME)
-                                    .map { java.io.File(filesDir, it) }
-                                    .filter { it.exists() }
-                                    .flatMap { it.readLines() }
-                                    .filter { it.isNotBlank() }
-                                    .takeLast(2000)
-                            }
-                            runOnUiThread { result.success(lines) }
-                        }.start()
-                    }
-
-                    "clearLogs" -> {
-                        Thread {
-                            try {
+                            val response = try {
                                 synchronized(XrayVpnService.LOG_FILE_LOCK) {
-                                    java.io.File(filesDir, XrayVpnService.LOG_FILE_NAME).writeText("")
-                                    java.io.File(filesDir, XrayVpnService.LOG_PREV_FILE_NAME).delete()
+                                    val logs = NativeLogStore(
+                                        File(filesDir, XrayVpnService.LOG_FILE_NAME),
+                                        File(filesDir, XrayVpnService.LOG_PREV_FILE_NAME),
+                                    )
+                                    if (reading) logs.read() else {
+                                        logs.clear()
+                                        null
+                                    }
                                 }
-                            } catch (_: Exception) {}
-                            runOnUiThread { result.success(null) }
+                            } catch (_: Exception) {
+                                // Exceptions can contain local paths and log contents.
+                                runOnUiThread {
+                                    if (reading) {
+                                        result.error("LOG_READ_FAILED", "Не удалось прочитать сохранённый журнал.", null)
+                                    } else {
+                                        result.error("LOG_CLEAR_FAILED", "Не удалось полностью очистить журнал.", null)
+                                    }
+                                }
+                                return@Thread
+                            }
+                            runOnUiThread { result.success(response) }
                         }.start()
                     }
 

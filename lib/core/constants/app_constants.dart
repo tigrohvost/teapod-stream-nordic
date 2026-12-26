@@ -1,6 +1,7 @@
 class AppConstants {
   static const String appName = 'TeapodStream';
-  static const String appVersion = '1.1.0';
+  // Requests made before the platform replies must not claim a stale version.
+  static String appVersion = 'unknown';
 
   /// Populated at startup from the xray binary via getBinaryVersions().
   static String xrayCoreVersion = '';

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models/routing_settings.dart';
 import '../../providers/settings_provider.dart';
+import '../../providers/profile_provider.dart';
 import '../../providers/vpn_provider.dart';
 import '../../providers/geo_provider.dart';
 import '../../core/services/settings_service.dart' show GeoPresets;
@@ -22,6 +23,8 @@ class RoutingScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settingsAsync = ref.watch(settingsProvider);
+    final profile = ref.watch(profileProvider).asData?.value;
+    final profileId = profile?.activeProfileId;
     final isConnected = ref.watch(vpnProvider.select((v) => v.isConnected));
     final geoState = ref.watch(geoProvider);
     final geoMissing = geoState is GeoMissing || geoState is GeoError;
@@ -47,26 +50,33 @@ class RoutingScreen extends ConsumerWidget {
               ),
             );
           },
+          skipLoadingOnRefresh: false,
           data: (settings) => _RoutingBody(
+            readonly: profile?.isReadonly ?? true,
             routing: settings.routing,
             isConnected: isConnected,
             geoMissing: geoMissing,
             geoipUrl: settings.geoipUrl,
             geositeUrl: settings.geositeUrl,
             sniffingEnabled: settings.sniffingEnabled,
-            onUpdate: (r) {
-              ref
-                  .read(settingsProvider.notifier)
-                  .save(settings.copyWith(routing: r));
-            },
-            onUpdateSniffing: (v) {
-              ref
-                  .read(settingsProvider.notifier)
-                  .save(settings.copyWith(sniffingEnabled: v));
-            },
-            onUpdateGeo: (ip, site) => ref
-                .read(settingsProvider.notifier)
-                .save(settings.copyWith(geoipUrl: ip, geositeUrl: site)),
+            onUpdate: (r) => saveProfileSettings(
+              context,
+              ref,
+              profileId,
+              (s) => s.copyWith(routing: r),
+            ),
+            onUpdateSniffing: (v) => saveProfileSettings(
+              context,
+              ref,
+              profileId,
+              (s) => s.copyWith(sniffingEnabled: v),
+            ),
+            onUpdateGeo: (ip, site) => saveProfileSettings(
+              context,
+              ref,
+              profileId,
+              (s) => s.copyWith(geoipUrl: ip, geositeUrl: site),
+            ),
           ),
         ),
       ),
@@ -80,6 +90,7 @@ class _RoutingBody extends StatelessWidget {
   final RoutingSettings routing;
   final bool isConnected;
   final bool geoMissing;
+  final bool readonly;
   final String geoipUrl;
   final String geositeUrl;
   final bool sniffingEnabled;
@@ -91,6 +102,7 @@ class _RoutingBody extends StatelessWidget {
     required this.routing,
     required this.isConnected,
     required this.geoMissing,
+    required this.readonly,
     required this.geoipUrl,
     required this.geositeUrl,
     required this.sniffingEnabled,
@@ -127,14 +139,18 @@ class _RoutingBody extends StatelessWidget {
     final t = Theme.of(context).extension<TeapodTokens>()!;
     final ruleStr = _ruleCount.toString().padLeft(2, '0');
     final geoHint = geoMissing
-        ? 'Загрузите geo-базы (Настройки → geo.data)'
+        ? 'Загрузите геобазы в разделе GEO.DATA ниже'
         : null;
-    const sniffHint = 'Требует снифинг (Настройки → xray)';
-    final domainLocked = !sniffingEnabled;
-    final geositeLocked = geoMissing || !sniffingEnabled;
+    const sniffHint = 'Включите снифинг в разделе BYPASS выше';
+    final geoLocked = readonly || geoMissing;
+    final domainLocked = readonly || !sniffingEnabled;
+    final geositeLocked = geoLocked || !sniffingEnabled;
+    final lockReason = readonly ? 'Профиль только для чтения' : null;
 
-    return Column(
+    return ListView(
+      padding: EdgeInsets.zero,
       children: [
+        if (readonly) const ReadonlyProfileNotice(),
         // ── Console header strip ────────────────────────────────
         Container(
           width: double.infinity,
@@ -238,231 +254,214 @@ class _RoutingBody extends StatelessWidget {
           ),
         ),
         const ReconnectBanner(),
-        // ── Scrollable sections ─────────────────────────────────
-        Expanded(
-          child: Opacity(
-            opacity: 1.0,
-            child: ListView(
-              padding: EdgeInsets.zero,
+        // 0x10 MODE
+        SetSectionHeader(t: t, addr: '0x10', label: 'mode'),
+        _ModeSelector(
+          t: t,
+          routing: routing,
+          locked: readonly,
+          onUpdate: onUpdate,
+        ),
+
+        if (routing.isActive) ...[
+          // 0x20 BYPASS
+          SetSectionHeader(t: t, addr: '0x20', label: 'bypass'),
+          // LAN
+          _RowToggle(
+            t: t,
+            title: 'Локальные сети',
+            hint: 'Не туннелировать 10/8, 192.168/16',
+            value: routing.bypassLocal,
+            locked: readonly,
+            onChange: (v) => onUpdate(routing.copyWith(bypassLocal: v)),
+          ),
+          // GeoIP
+          _ToggleWithChips(
+            t: t,
+            subLabel: 'geoip',
+            count: routing.geoCodes.length,
+            enabled: routing.geoEnabled,
+            locked: geoLocked,
+            lockedReason: lockReason ?? geoHint,
+            hint: geoHint,
+            onToggle: (v) => onUpdate(routing.copyWith(geoEnabled: v)),
+            chips: routing.geoCodes,
+            onRemove: geoLocked
+                ? null
+                : (code) => onUpdate(
+                    routing.copyWith(
+                      geoCodes: routing.geoCodes
+                          .where((c) => c != code)
+                          .toList(),
+                    ),
+                  ),
+            onAdd: geoLocked ? null : () => _showCountryPicker(context),
+            addLabel: '+ регион',
+          ),
+          // Sniffing
+          _RowToggle(
+            t: t,
+            title: 'Снифинг',
+            hint:
+                'Определять домен из TLS SNI · нужен для domain.suffix и geosite',
+            value: sniffingEnabled,
+            locked: readonly,
+            onChange: onUpdateSniffing,
+          ),
+          // Domain
+          _ToggleWithChips(
+            t: t,
+            subLabel: 'domain.suffix',
+            count: routing.domainZones.length,
+            enabled: routing.domainEnabled,
+            locked: domainLocked,
+            lockedReason: lockReason ?? sniffHint,
+            hint: !sniffingEnabled ? sniffHint : null,
+            last: true,
+            onToggle: (v) => onUpdate(routing.copyWith(domainEnabled: v)),
+            chips: routing.domainZones.map(_formatDomainLabel).toList(),
+            chipKeys: routing.domainZones,
+            onRemove: domainLocked
+                ? null
+                : (zone) => onUpdate(
+                    routing.copyWith(
+                      domainZones: routing.domainZones
+                          .where((z) => z != zone)
+                          .toList(),
+                    ),
+                  ),
+            onAdd: domainLocked ? null : () => _showDomainPicker(context),
+            addLabel: '+ суффикс',
+          ),
+
+          // 0x30 GEOSITE
+          SetSectionHeader(t: t, addr: '0x30', label: 'geosite.sets'),
+          _ToggleWithChips(
+            t: t,
+            subLabel: 'geosite',
+            count: routing.geositeCodes.length,
+            enabled: routing.geositeEnabled,
+            locked: geositeLocked,
+            lockedReason:
+                lockReason ?? (!sniffingEnabled ? sniffHint : geoHint),
+            hint: !sniffingEnabled ? sniffHint : geoHint,
+            last: false,
+            onToggle: (v) => onUpdate(routing.copyWith(geositeEnabled: v)),
+            chips: routing.geositeCodes,
+            onRemove: geositeLocked
+                ? null
+                : (code) => onUpdate(
+                    routing.copyWith(
+                      geositeCodes: routing.geositeCodes
+                          .where((c) => c != code)
+                          .toList(),
+                    ),
+                  ),
+            onAdd: geositeLocked ? null : () => _showGeositePicker(context),
+            addLabel: '+ категория',
+          ),
+
+          // 0x35 SITES
+          SetSectionHeader(t: t, addr: '0x35', label: 'sites'),
+          _ToggleWithChips(
+            t: t,
+            subLabel: 'sites',
+            count: routing.sites.length,
+            enabled: routing.sitesEnabled,
+            locked: domainLocked,
+            lockedReason: lockReason ?? sniffHint,
+            hint: !sniffingEnabled ? sniffHint : null,
+            last: true,
+            onToggle: (v) => onUpdate(routing.copyWith(sitesEnabled: v)),
+            chips: routing.sites,
+            onRemove: domainLocked
+                ? null
+                : (site) => onUpdate(
+                    routing.copyWith(
+                      sites: routing.sites.where((s) => s != site).toList(),
+                    ),
+                  ),
+            onAdd: domainLocked ? null : () => _showSitesPicker(context),
+            addLabel: '+ сайт',
+          ),
+        ],
+
+        // 0x40 EXTRAS
+        SetSectionHeader(t: t, addr: '0x40', label: 'extras'),
+        _RowToggle(
+          t: t,
+          title: 'Блокировка рекламы',
+          hint: geoHint ?? 'geosite:category-ads-all → block',
+          value: routing.adBlockEnabled,
+          locked: geoLocked,
+          lockedReason: lockReason ?? geoHint,
+          onChange: (v) => onUpdate(routing.copyWith(adBlockEnabled: v)),
+        ),
+        _RowToggle(
+          t: t,
+          title: 'Российские сервисы',
+          hint: 'Яндекс, VK, Сбер, Ozon, Авито и др. → выбранный outbound',
+          value: routing.ruServicesEnabled,
+          locked: readonly,
+          last: true,
+          onChange: (v) => onUpdate(routing.copyWith(ruServicesEnabled: v)),
+        ),
+
+        // 0x50 GEO.DATA
+        SetSectionHeader(t: t, addr: '0x50', label: 'geo.data'),
+        GestureDetector(
+          onTap: readonly
+              ? () => showReadonlySnack(context)
+              : () => showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  backgroundColor: t.bgElev,
+                  builder: (_) => _GeoSourceSheet(
+                    currentGeoipUrl: geoipUrl,
+                    currentGeositeUrl: geositeUrl,
+                    onSave: onUpdateGeo,
+                  ),
+                ),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+            decoration: BoxDecoration(
+              border: Border(bottom: BorderSide(color: t.lineSoft)),
+            ),
+            child: Row(
               children: [
-                // 0x10 MODE
-                _SectionHeader(t: t, addr: '0x10', label: 'mode'),
-                _ModeSelector(
-                  t: t,
-                  routing: routing,
-                  locked: false,
-                  onUpdate: onUpdate,
-                ),
-
-                if (routing.isActive) ...[
-                  // 0x20 BYPASS
-                  _SectionHeader(t: t, addr: '0x20', label: 'bypass'),
-                  // LAN
-                  _RowToggle(
-                    t: t,
-                    title: 'Локальные сети',
-                    hint: 'Не туннелировать 10/8, 192.168/16',
-                    value: routing.bypassLocal,
-                    locked: false,
-                    onChange: (v) => onUpdate(routing.copyWith(bypassLocal: v)),
-                  ),
-                  // GeoIP
-                  _ToggleWithChips(
-                    t: t,
-                    subLabel: 'geoip',
-                    count: routing.geoCodes.length,
-                    enabled: routing.geoEnabled,
-                    locked: geoMissing,
-                    hint: geoHint,
-                    onToggle: (v) => onUpdate(routing.copyWith(geoEnabled: v)),
-                    chips: routing.geoCodes,
-                    onRemove: geoMissing
-                        ? null
-                        : (code) => onUpdate(
-                            routing.copyWith(
-                              geoCodes: routing.geoCodes
-                                  .where((c) => c != code)
-                                  .toList(),
-                            ),
-                          ),
-                    onAdd: geoMissing
-                        ? null
-                        : () => _showCountryPicker(context),
-                    addLabel: '+ регион',
-                  ),
-                  // Sniffing
-                  _RowToggle(
-                    t: t,
-                    title: 'Снифинг',
-                    hint:
-                        'Определять домен из TLS SNI · нужен для domain.suffix и geosite',
-                    value: sniffingEnabled,
-                    locked: false,
-                    onChange: onUpdateSniffing,
-                  ),
-                  // Domain
-                  _ToggleWithChips(
-                    t: t,
-                    subLabel: 'domain.suffix',
-                    count: routing.domainZones.length,
-                    enabled: routing.domainEnabled,
-                    locked: domainLocked,
-                    hint: !sniffingEnabled ? sniffHint : null,
-                    last: true,
-                    onToggle: (v) =>
-                        onUpdate(routing.copyWith(domainEnabled: v)),
-                    chips: routing.domainZones.map(_formatDomainLabel).toList(),
-                    chipKeys: routing.domainZones,
-                    onRemove: domainLocked
-                        ? null
-                        : (zone) => onUpdate(
-                            routing.copyWith(
-                              domainZones: routing.domainZones
-                                  .where((z) => z != zone)
-                                  .toList(),
-                            ),
-                          ),
-                    onAdd: domainLocked
-                        ? null
-                        : () => _showDomainPicker(context),
-                    addLabel: '+ суффикс',
-                  ),
-
-                  // 0x30 GEOSITE
-                  _SectionHeader(t: t, addr: '0x30', label: 'geosite.sets'),
-                  _ToggleWithChips(
-                    t: t,
-                    subLabel: 'geosite',
-                    count: routing.geositeCodes.length,
-                    enabled: routing.geositeEnabled,
-                    locked: geositeLocked,
-                    hint: !sniffingEnabled ? sniffHint : geoHint,
-                    last: false,
-                    onToggle: (v) =>
-                        onUpdate(routing.copyWith(geositeEnabled: v)),
-                    chips: routing.geositeCodes,
-                    onRemove: geositeLocked
-                        ? null
-                        : (code) => onUpdate(
-                            routing.copyWith(
-                              geositeCodes: routing.geositeCodes
-                                  .where((c) => c != code)
-                                  .toList(),
-                            ),
-                          ),
-                    onAdd: geositeLocked
-                        ? null
-                        : () => _showGeositePicker(context),
-                    addLabel: '+ категория',
-                  ),
-
-                  // 0x35 SITES
-                  _SectionHeader(t: t, addr: '0x35', label: 'sites'),
-                  _ToggleWithChips(
-                    t: t,
-                    subLabel: 'sites',
-                    count: routing.sites.length,
-                    enabled: routing.sitesEnabled,
-                    locked: domainLocked,
-                    hint: !sniffingEnabled ? sniffHint : null,
-                    last: true,
-                    onToggle: (v) =>
-                        onUpdate(routing.copyWith(sitesEnabled: v)),
-                    chips: routing.sites,
-                    onRemove: domainLocked
-                        ? null
-                        : (site) => onUpdate(
-                            routing.copyWith(
-                              sites: routing.sites
-                                  .where((s) => s != site)
-                                  .toList(),
-                            ),
-                          ),
-                    onAdd: domainLocked
-                        ? null
-                        : () => _showSitesPicker(context),
-                    addLabel: '+ сайт',
-                  ),
-                ],
-
-                // 0x40 EXTRAS
-                _SectionHeader(t: t, addr: '0x40', label: 'extras'),
-                _RowToggle(
-                  t: t,
-                  title: 'Блокировка рекламы',
-                  hint: geoHint ?? 'geosite:category-ads-all → block',
-                  value: routing.adBlockEnabled,
-                  locked: geoMissing,
-                  onChange: (v) =>
-                      onUpdate(routing.copyWith(adBlockEnabled: v)),
-                ),
-                _RowToggle(
-                  t: t,
-                  title: 'Российские сервисы',
-                  hint:
-                      'Яндекс, VK, Сбер, Ozon, Авито и др. → выбранный outbound',
-                  value: routing.ruServicesEnabled,
-                  locked: false,
-                  last: true,
-                  onChange: (v) =>
-                      onUpdate(routing.copyWith(ruServicesEnabled: v)),
-                ),
-
-                // 0x50 GEO.DATA
-                _SectionHeader(t: t, addr: '0x50', label: 'geo.data'),
-                GestureDetector(
-                  onTap: () => showModalBottomSheet<void>(
-                    context: context,
-                    isScrollControlled: true,
-                    backgroundColor: t.bgElev,
-                    builder: (_) => _GeoSourceSheet(
-                      currentGeoipUrl: geoipUrl,
-                      currentGeositeUrl: geositeUrl,
-                      onSave: onUpdateGeo,
-                    ),
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
-                    decoration: BoxDecoration(
-                      border: Border(bottom: BorderSide(color: t.lineSoft)),
-                    ),
-                    child: Row(
-                      children: [
-                        Text(
-                          'ИСТОЧНИК',
-                          style: AppTheme.mono(
-                            size: 10,
-                            color: t.textMuted,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          GeoPresets.nameOf(geoipUrl, geositeUrl),
-                          style: AppTheme.mono(size: 10, color: t.textDim),
-                        ),
-                        const Spacer(),
-                        Text(
-                          '›',
-                          style: AppTheme.mono(size: 16, color: t.textMuted),
-                        ),
-                      ],
-                    ),
+                Text(
+                  'ИСТОЧНИК',
+                  style: AppTheme.mono(
+                    size: 10,
+                    color: t.textMuted,
+                    letterSpacing: 1,
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
-                  decoration: BoxDecoration(
-                    border: Border(bottom: BorderSide(color: t.line)),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    GeoPresets.nameOf(geoipUrl, geositeUrl),
+                    style: AppTheme.mono(size: 10, color: t.textDim),
                   ),
-                  child: const _GeoUpdateRow(),
                 ),
-
-                const SizedBox(height: 32),
+                Icon(
+                  readonly ? Icons.lock_outline : Icons.chevron_right,
+                  size: 18,
+                  color: t.textMuted,
+                ),
               ],
             ),
           ),
         ),
+        Container(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: t.line)),
+          ),
+          child: const _GeoUpdateRow(),
+        ),
+
+        const SizedBox(height: 32),
       ],
     );
   }
@@ -886,57 +885,6 @@ class _RoutingBody extends StatelessWidget {
   }
 }
 
-// ── Section header ────────────────────────────────────────────────
-
-class _SectionHeader extends StatelessWidget {
-  final TeapodTokens t;
-  final String addr;
-  final String label;
-  const _SectionHeader({
-    required this.t,
-    required this.addr,
-    required this.label,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: t.lineSoft)),
-      ),
-      child: Row(
-        children: [
-          Text(
-            addr,
-            style: AppTheme.mono(
-              size: 10,
-              color: t.textMuted,
-              letterSpacing: 1,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text('·', style: AppTheme.mono(size: 10, color: t.textMuted)),
-          const SizedBox(width: 8),
-          Text(
-            label.toUpperCase(),
-            style: AppTheme.mono(size: 10, color: t.textDim, letterSpacing: 1),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '—' * 16,
-              style: AppTheme.mono(size: 10, color: t.textMuted),
-              overflow: TextOverflow.clip,
-              maxLines: 1,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 // ── Mode selector ─────────────────────────────────────────────────
 
 class _ModeSelector extends StatelessWidget {
@@ -1049,6 +997,7 @@ class _ToggleWithChips extends StatelessWidget {
   final bool locked;
   final bool last;
   final String? hint;
+  final String? lockedReason;
   final void Function(bool) onToggle;
   final List<String> chips;
   final List<String>? chipKeys;
@@ -1066,6 +1015,7 @@ class _ToggleWithChips extends StatelessWidget {
     required this.chips,
     required this.addLabel,
     this.hint,
+    this.lockedReason,
     this.chipKeys,
     this.onRemove,
     this.onAdd,
@@ -1087,6 +1037,7 @@ class _ToggleWithChips extends StatelessWidget {
             hint: hint,
             value: enabled,
             locked: locked,
+            lockedReason: lockedReason,
             onChange: onToggle,
           ),
           if (enabled) ...[
@@ -1132,6 +1083,7 @@ class _RowToggle extends StatelessWidget {
   final TeapodTokens t;
   final String title;
   final String? hint;
+  final String? lockedReason;
   final bool value;
   final bool locked;
   final bool last;
@@ -1144,6 +1096,7 @@ class _RowToggle extends StatelessWidget {
     required this.locked,
     required this.onChange,
     this.hint,
+    this.lockedReason,
     this.last = false,
   });
 
@@ -1154,6 +1107,7 @@ class _RowToggle extends StatelessWidget {
     hint: hint,
     value: value,
     locked: locked,
+    lockedReason: lockedReason,
     onChange: onChange,
   );
 }
@@ -1208,12 +1162,14 @@ class _SquareChip extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              label,
-              style: AppTheme.mono(
-                size: 11,
-                color: textColor,
-                letterSpacing: 0.5,
+            Flexible(
+              child: Text(
+                label,
+                style: AppTheme.mono(
+                  size: 11,
+                  color: textColor,
+                  letterSpacing: 0.5,
+                ),
               ),
             ),
             if (showDelete && onTap != null) ...[

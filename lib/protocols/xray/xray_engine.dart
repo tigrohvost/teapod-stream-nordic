@@ -35,6 +35,8 @@ class XrayEngine implements VpnEngine {
         'appliedSettings': plan.appliedSettings,
         'unsupportedSettings': plan.unsupportedSettings,
         'fingerprint': fingerprint,
+        // Local state only. No server name, URI or credentials in planInfo.
+        'serverIdentity': config.connectionIdentity,
       }),
       'socksPort': options.socksPort,
       'socksUser': options.socksUser,
@@ -116,6 +118,22 @@ class XrayEngine implements VpnEngine {
     );
   }
 
+  /// An old or incomplete local plan should not hide a running service.
+  static Map<String, dynamic> decodePlan(Object? data) {
+    if (data is! String) return const {};
+    try {
+      final plan = jsonDecode(data);
+      if (plan is! Map<String, dynamic>) return const {};
+      return {
+        for (final key in ['serverIdentity', 'fingerprint', 'source'])
+          if (plan[key] is String) key: plan[key],
+        if (plan['revision'] is int) 'revision': plan['revision'],
+      };
+    } on FormatException {
+      return const {};
+    }
+  }
+
   /// Get current VPN state with SOCKS credentials (for sync on app start).
   /// Reports `disconnected` when the service can't be queried.
   Future<NativeVpnState> getVpnState() async =>
@@ -150,9 +168,7 @@ class XrayEngine implements VpnEngine {
           connectedAtMs: (result['connectedAtMs'] as num?)?.toInt() ?? 0,
           sessionId: (result['sessionId'] as num?)?.toInt() ?? 0,
           mode: result['mode'] as String? ?? 'unknown',
-          plan:
-              jsonDecode(result['planInfo'] as String? ?? '{}')
-                  as Map<String, dynamic>,
+          plan: decodePlan(result['planInfo']),
         );
       }
     } catch (_) {}
@@ -182,7 +198,7 @@ class XrayEngine implements VpnEngine {
   Future<List<VpnLogEntry>> getLogs() async {
     try {
       final lines = await _channel.invokeMethod<List<Object?>>('getLogs');
-      if (lines == null) return [];
+      if (lines == null) throw const FormatException();
       return lines
           .whereType<String>()
           .map((line) {
@@ -190,7 +206,8 @@ class XrayEngine implements VpnEngine {
             final idx2 = line.indexOf('|', idx1 + 1);
             if (idx1 < 0 || idx2 < 0) return null;
             final ts = int.tryParse(line.substring(0, idx1));
-            if (ts == null) return null;
+            // Skip one corrupt timestamp without discarding valid neighbours.
+            if (ts == null || ts < 0 || ts > 8640000000000000) return null;
             final levelStr = line.substring(idx1 + 1, idx2);
             final message = line.substring(idx2 + 1);
             final level = LogLevel.values.firstWhere(
@@ -207,7 +224,10 @@ class XrayEngine implements VpnEngine {
           .whereType<VpnLogEntry>()
           .toList();
     } catch (_) {
-      return [];
+      throw PlatformException(
+        code: 'LOG_READ_FAILED',
+        message: 'Не удалось прочитать сохранённый журнал.',
+      );
     }
   }
 
@@ -215,7 +235,12 @@ class XrayEngine implements VpnEngine {
   Future<void> clearLogs() async {
     try {
       await _channel.invokeMethod<void>('clearLogs');
-    } catch (_) {}
+    } catch (_) {
+      throw PlatformException(
+        code: 'LOG_CLEAR_FAILED',
+        message: 'Не удалось полностью очистить журнал.',
+      );
+    }
   }
 
   /// Get current stats (for background polling).

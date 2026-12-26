@@ -67,7 +67,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         .watch(appVersionProvider)
         .maybeWhen(data: (v) => v, orElse: () => 'v?');
     final t = Theme.of(context).extension<TeapodTokens>()!;
-    final profileReadonly = profileState?.isReadonly ?? false;
+    final profileReadonly = profileState?.isReadonly ?? true;
     final locked = profileReadonly;
     final updateState = ref.watch(updateProvider);
     final hasUpdate =
@@ -101,13 +101,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     style: AppTheme.mono(size: 12, color: t.danger),
                   ),
                 ),
+                skipLoadingOnRefresh: false,
                 data: (settings) => _SettingsBody(
+                  key: ValueKey(profileState?.activeProfileId),
                   settings: settings,
                   isProfileReadonly: profileReadonly,
                   hasUpdate: hasUpdate,
                   version: version,
                   xrayVersion: _xrayVersion,
-                  onUpdate: (s) => ref.read(settingsProvider.notifier).save(s),
+                  onUpdate: (s) => saveProfileSettings(
+                    context,
+                    ref,
+                    profileState?.activeProfileId,
+                    (_) => s,
+                  ),
                 ),
               ),
             ),
@@ -177,8 +184,8 @@ class _SetHeroPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final wordColor = locked ? t.warning : t.text;
-    final lockColor = locked ? t.warning : t.textDim;
+    final wordColor = locked ? t.warningText : t.text;
+    final lockColor = locked ? t.warningText : t.textDim;
     final borderColor = locked ? t.warning : t.line;
 
     return Container(
@@ -390,6 +397,7 @@ class _SettingsBody extends StatefulWidget {
   final void Function(AppSettings) onUpdate;
 
   const _SettingsBody({
+    super.key,
     required this.settings,
     required this.isProfileReadonly,
     required this.hasUpdate,
@@ -687,7 +695,13 @@ class _KVRow extends StatelessWidget {
               letterSpacing: 1,
             ),
           ),
-          Text(v, style: AppTheme.mono(size: 11, color: t.text)),
+          Flexible(
+            child: Text(
+              v,
+              textAlign: TextAlign.end,
+              style: AppTheme.mono(size: 11, color: t.text),
+            ),
+          ),
         ],
       ),
     );
@@ -726,13 +740,16 @@ class _KVRowTap extends StatelessWidget {
                 letterSpacing: 1,
               ),
             ),
-            Row(
-              children: [
-                Text(v, style: AppTheme.mono(size: 11, color: t.accentText)),
-                const SizedBox(width: 6),
-                Text('›', style: AppTheme.mono(size: 14, color: t.textMuted)),
-              ],
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                v,
+                textAlign: TextAlign.end,
+                style: AppTheme.mono(size: 11, color: t.accentText),
+              ),
             ),
+            const SizedBox(width: 6),
+            Text('›', style: AppTheme.mono(size: 14, color: t.textMuted)),
           ],
         ),
       ),
@@ -752,17 +769,23 @@ class _UpdateChannelSegment extends ConsumerWidget {
         .watch(settingsProvider)
         .maybeWhen(data: (d) => d, orElse: () => null);
     if (settings == null) return const SizedBox.shrink();
+    final profile = ref.watch(profileProvider).asData?.value;
     return SetSegSquare(
       t: t,
       value: settings.updateChannel == UpdateChannel.stable ? 'stable' : 'beta',
       opts: const [('stable', 'STABLE'), ('beta', 'BETA')],
-      locked: false,
+      locked: profile?.isReadonly ?? true,
       onChanged: (v) async {
         final ch = v == 'stable' ? UpdateChannel.stable : UpdateChannel.beta;
-        await ref
-            .read(settingsProvider.notifier)
-            .save(settings.copyWith(updateChannel: ch));
-        ref.read(updateProvider.notifier).checkForUpdate();
+        final saved = await saveProfileSettings(
+          context,
+          ref,
+          profile?.activeProfileId,
+          (s) => s.copyWith(updateChannel: ch),
+        );
+        if (saved && context.mounted) {
+          ref.read(updateProvider.notifier).checkForUpdate();
+        }
       },
     );
   }
@@ -779,6 +802,7 @@ class _AppearanceRows extends ConsumerWidget {
     final palette = ref.watch(appPaletteProvider).value ?? AppPalette.nord;
     final themeMode = ref.watch(themeModeProvider);
     final accent = ref.watch(accentProvider);
+    final profile = ref.watch(profileProvider).asData?.value;
     final settings = ref
         .watch(settingsProvider)
         .maybeWhen(data: (d) => d, orElse: () => null);
@@ -827,13 +851,14 @@ class _AppearanceRows extends ConsumerWidget {
                   t: t,
                   value: settings.fontScale.name,
                   opts: const [('normal', 'ОБЫЧНЫЙ'), ('large', 'КРУПНЫЙ')],
-                  onChanged: (value) => ref
-                      .read(settingsProvider.notifier)
-                      .save(
-                        settings.copyWith(
-                          fontScale: FontScale.values.byName(value),
-                        ),
-                      ),
+                  locked: profile?.isReadonly ?? true,
+                  onChanged: (value) => saveProfileSettings(
+                    context,
+                    ref,
+                    profile?.activeProfileId,
+                    (s) =>
+                        s.copyWith(fontScale: FontScale.values.byName(value)),
+                  ),
                 ),
         ),
         if (palette == AppPalette.nord)

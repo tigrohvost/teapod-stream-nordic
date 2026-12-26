@@ -7,6 +7,7 @@ import '../models/dns_config.dart';
 import '../models/routing_settings.dart';
 import '../constants/app_constants.dart';
 import 'storage_secure_service.dart';
+import 'storage_queue.dart';
 import 'storage_migration_service.dart';
 import 'update_service.dart' show UpdateChannel;
 
@@ -581,26 +582,21 @@ class SettingsService {
     );
   }
 
-  static Future<void> _writes = Future.value();
+  static final _writes = StorageQueue();
   Future<void> save(
     AppSettings settings, {
     String? profileId,
     bool updateProfile = true,
     AppSettings? base,
   }) {
-    final result = _writes.then(
-      (_) => _save(
+    return _writes.run(
+      () => _save(
         settings,
         profileId: profileId,
         updateProfile: updateProfile,
         base: base,
       ),
     );
-    _writes = result.then<void>(
-      (_) {},
-      onError: (Object e, StackTrace stack) {},
-    );
-    return result;
   }
 
   Future<void> _save(
@@ -619,24 +615,31 @@ class SettingsService {
               jsonEncode(before[e.key]) != jsonEncode(e.value))
             e.key: e.value,
       };
-      await ProfileStorageService().commit(
-        (s) => (
-          profiles: s.profiles
-              .map(
-                (p) => p.id == (profileId ?? profileSnapshot.activeProfileId)
-                    ? p.copyWith(
-                        settings: AppSettings.fromJson({
-                          ...p.settings.toJson(),
-                          ...changes,
-                        }),
-                      )
-                    : p,
-              )
-              .toList(),
+      final targetId = profileId ?? profileSnapshot.activeProfileId;
+      await ProfileStorageService().commit((s) {
+        // Check the serialized snapshot, not the earlier UI state. The profile
+        // can be locked or removed while the write waits in the queue.
+        final target = s.profiles.where((p) => p.id == targetId).firstOrNull;
+        if (target == null || target.readonly) {
+          throw StateError('Профиль недоступен для записи');
+        }
+        return (
+          profiles: [
+            for (final profile in s.profiles)
+              if (profile.id == targetId)
+                profile.copyWith(
+                  settings: AppSettings.fromJson({
+                    ...profile.settings.toJson(),
+                    ...changes,
+                  }),
+                )
+              else
+                profile,
+          ],
           activeProfileId: s.activeProfileId,
           revision: s.revision,
-        ),
-      );
+        );
+      });
     } else if (profileSnapshot.profiles.isEmpty) {
       await ProfileStorageService().commit(
         (s) => s.profiles.isNotEmpty

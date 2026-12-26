@@ -43,7 +43,35 @@ class _Vpn extends VpnNotifier {
       state = state.copyWith(connectionState: VpnState.disconnected);
 
   @override
-  Future<VpnState?> syncNativeState() async => null;
+  Future<VpnState?> syncNativeState() async => state.connectionState;
+  @override
+  Future<void> pingStaleConfigs() async {}
+}
+
+class _AutoVpn extends _Vpn {
+  _AutoVpn(super.initial);
+  int starts = 0;
+
+  @override
+  Future<void> connect() async {
+    starts++;
+  }
+}
+
+class _StartupSettings extends SettingsNotifier {
+  @override
+  Future<AppSettings> build() async =>
+      const AppSettings(autoConnect: true, ipLookupEnabled: false);
+}
+
+class _AutoConfigs extends ConfigNotifier {
+  _AutoConfigs(this.items);
+  final List<VpnConfig> items;
+  @override
+  Future<ConfigState> build() async {
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    return ConfigState(configs: items, activeSubscriptionId: 'auto');
+  }
 }
 
 class _Settings extends SettingsNotifier {
@@ -99,6 +127,7 @@ void main() {
     Widget child, {
     VpnState2 vpn = const VpnState2(),
     VpnConfig? selected,
+    VpnConfig? other,
     bool pending = false,
     bool enabled = true,
     Future<IpInfo?> Function()? lookup,
@@ -108,13 +137,11 @@ void main() {
         vpnProvider.overrideWith(() => _Vpn(vpn)),
         settingsProvider.overrideWith(() => _Settings(enabled)),
         ipInfoProvider.overrideWith(() => _IpInfo(lookup)),
-        configProvider.overrideWith(
-          () => _Configs(selected == null ? [] : [selected]),
-        ),
+        configProvider.overrideWith(() => _Configs([?selected, ?other])),
         profileProvider.overrideWith(_Profiles.new),
         effectiveConfigProvider.overrideWith((ref) => selected),
         pendingReconnectProvider.overrideWith((ref) => pending),
-        appVersionProvider.overrideWith((ref) async => 'v1.6.17-phone'),
+        appVersionProvider.overrideWith((ref) async => 'v1.6.18-phone'),
       ],
       child: child,
     );
@@ -141,6 +168,7 @@ void main() {
     double width = 360,
     double height = 800,
     VpnConfig? selected,
+    VpnConfig? other,
     bool pending = false,
     bool enabled = true,
     Future<IpInfo?> Function()? lookup,
@@ -164,6 +192,7 @@ void main() {
         enabled: enabled,
         lookup: lookup,
         selected: selected,
+        other: other,
       ),
     );
     await tester.runAsync(
@@ -343,6 +372,120 @@ void main() {
     }
   }
 
+  final a = VlessParser.parseUri('trojan://test@a.example.test:443#Oslo')!;
+  final b = VlessParser.parseUri('trojan://test@b.example.test:443#Riga')!;
+
+  for (final (phase, empty, expected) in [
+    (VpnState.disconnected, false, 1),
+    (VpnState.disconnected, true, 0),
+    (VpnState.connected, false, 0),
+    (VpnState.connecting, false, 0),
+    (VpnState.blocked, false, 0),
+    (VpnState.stopBlocked, false, 0),
+  ]) {
+    testWidgets('startup with AUTO, $phase, empty=$empty', (tester) async {
+      setPhoneSize(tester);
+      final vpn = _AutoVpn(VpnState2(connectionState: phase));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      for (final channel in [
+        const MethodChannel(AppConstants.methodChannel),
+        const MethodChannel('${AppConstants.methodChannel}/events'),
+      ]) {
+        messenger.setMockMethodCallHandler(channel, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      final items = [
+        if (!empty)
+          VpnConfig.fromJson({
+            ...a.toJson(),
+            'subscriptionId': 'auto',
+            'probeStatus': 'failed',
+          }),
+      ];
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            vpnProvider.overrideWith(() => vpn),
+            configProvider.overrideWith(() => _AutoConfigs(items)),
+            settingsProvider.overrideWith(_StartupSettings.new),
+            profileProvider.overrideWith(_Profiles.new),
+          ],
+          child: const TeapodApp(),
+        ),
+      );
+      expect(vpn.starts, 0);
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(vpn.starts, expected);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final scale in [1.0, 2.0]) {
+    testWidgets('live and selected server stay separate at scale $scale', (
+      tester,
+    ) async {
+      await pumpScreen(
+        tester,
+        width: 320,
+        height: 460,
+        scale: scale,
+        vpn: VpnState2(
+          connectionState: VpnState.connected,
+          appliedServerIdentity: a.connectionIdentity,
+        ),
+        selected: b,
+        other: a,
+      );
+      await tester.pump();
+      expect(find.text('Сейчас · Oslo'), findsOneWidget);
+      expect(find.text('Выбран · Riga'), findsOneWidget);
+      expect(find.text('Применить').hitTestable(), findsOneWidget);
+      expect(find.byType(Scrollable), findsNothing);
+      expect(
+        find.byTooltip('Журнал подключения').hitTestable(),
+        findsOneWidget,
+      );
+      expect(find.byType(LiveSparkline), findsOneWidget);
+      await capture(tester, 'home-change-server-$scale');
+      await tester.tap(find.text('Применить'));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Сменить сервер?'), findsOneWidget);
+      await tester.tap(find.text('Отмена'));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('ONLINE'), findsOneWidget);
+    });
+  }
+
+  for (final missing in [false, true]) {
+    testWidgets(
+      'unidentified and removed servers are not inferred from selection ($missing)',
+      (tester) async {
+        await pumpScreen(
+          tester,
+          vpn: VpnState2(
+            connectionState: VpnState.connected,
+            appliedServerIdentity: missing ? a.connectionIdentity : null,
+          ),
+          selected: b,
+        );
+        expect(
+          find.text(
+            missing
+                ? 'Сейчас · сервер вне списка'
+                : 'Сейчас · сервер неизвестен',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Выбран · Riga'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel('отключить').hitTestable(),
+          findsOneWidget,
+        );
+      },
+    );
+  }
+
   final longConfig =
       VlessParser.parseUri('trojan://fixture@owned.example.test:443')!.copyWith(
         name:
@@ -373,6 +516,7 @@ void main() {
           vpn: VpnState2(
             connectionState: VpnState.connected,
             appliedMode: 'allExcept',
+            appliedServerIdentity: selected.connectionIdentity,
             appliedSource: 'managed',
             stats: VpnStats(
               uploadSpeedBps: 152300,
@@ -394,7 +538,7 @@ void main() {
         expect(find.byType(Scrollable), findsNothing);
         final log = find.byTooltip('Журнал подключения');
         final graph = find.byType(LiveSparkline);
-        final version = find.text('v1.6.17-phone');
+        final version = find.text('v1.6.18-phone');
         expect(log.hitTestable(), findsOneWidget);
         expect(
           find.byTooltip('Переподключить и применить настройки').hitTestable(),
@@ -518,6 +662,7 @@ void main() {
           vpn: VpnState2(
             connectionState: VpnState.connected,
             appliedMode: 'all',
+            appliedServerIdentity: server.connectionIdentity,
             stats: VpnStats(
               downloadSpeedBps: 2330000,
               uploadSpeedBps: 82000,
@@ -585,7 +730,7 @@ void main() {
       await tester.pumpAndSettle();
       final log = find.byTooltip('Журнал подключения');
       expect(
-        tester.getTopLeft(find.text('v1.6.17-phone')).dy,
+        tester.getTopLeft(find.text('v1.6.18-phone')).dy,
         greaterThanOrEqualTo(28),
       );
       expect(

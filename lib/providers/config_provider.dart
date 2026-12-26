@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/interfaces/vpn_engine.dart';
@@ -24,11 +25,51 @@ export '../core/services/import_service.dart'
 class SubscriptionRefreshResult {
   final int configs;
   final int skipped;
+  final bool applied;
   const SubscriptionRefreshResult({
     required this.configs,
     required this.skipped,
+  }) : applied = true;
+
+  const SubscriptionRefreshResult.superseded()
+    : configs = 0,
+      skipped = 0,
+      applied = false;
+}
+
+class SubscriptionRefreshSummary {
+  final int updated;
+  final int superseded;
+  final int skippedConfigs;
+
+  /// Keep the failed snapshots for retry, never print their URLs or titles.
+  final List<Subscription> failed;
+
+  const SubscriptionRefreshSummary({
+    required this.updated,
+    required this.superseded,
+    required this.skippedConfigs,
+    required this.failed,
   });
 }
+
+class _ObsoleteSubscription implements Exception {
+  const _ObsoleteSubscription();
+}
+
+class _DuplicateSubscriptionUrl implements Exception {}
+
+// Low-level errors may contain credentials, query strings or a whole profile.
+String subscriptionFailureMessage(Object error) => switch (error) {
+  _DuplicateSubscriptionUrl() =>
+    'Этот адрес уже используется другой подпиской.',
+  UntrustedCertificateException() ||
+  HandshakeException() => 'Не удалось проверить сертификат сервера.',
+  TimeoutException() => 'Сервер не ответил вовремя.',
+  SocketException() => 'Не удалось связаться с сервером.',
+  FormatException() => 'Проверьте адрес и формат подписки.',
+  _ => 'Не удалось обновить подписку. Попробуйте ещё раз.',
+};
 
 final configRepositoryProvider = Provider((ref) => ConfigRepository());
 
@@ -54,7 +95,9 @@ final configValidationProvider = Provider<Future<void> Function(VpnConfig)>(
 );
 
 class ConfigNotifier extends AsyncNotifier<ConfigState> {
-  final _refreshGeneration = <String, int>{};
+  // Newer requests supersede older responses. A background refresh must
+  // never displace an in-progress URL replacement.
+  final _inFlight = <String, ({Object ticket, bool replacing})>{};
   ConfigRepository get _repository => ref.read(configRepositoryProvider);
   ImportService get _validator =>
       ImportService(validateConfig: ref.read(configValidationProvider));
@@ -78,6 +121,7 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
   /// settings, whichever screen or import channel started it.
   Future<SubscriptionFetchResult> Function(String) _fetcher({
     bool allowSelfSigned = false,
+    void Function()? beforeRequest,
   }) {
     Future<(AppSettings, HwidDeviceInfo?)>? identity;
     Future<(AppSettings, HwidDeviceInfo?)> resolve() async {
@@ -90,6 +134,7 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
 
     return (url) async {
       final (settings, hwid) = await (identity ??= resolve());
+      beforeRequest?.call();
       return ref
           .read(subscriptionServiceProvider)
           .fetchSubscription(
@@ -101,12 +146,12 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
     };
   }
 
-  void _logSkipped(String name, int skipped) {
+  void _logSkipped(int skipped) {
     if (skipped == 0) return;
     ref
         .read(logServiceProvider.notifier)
         .addWarning(
-          'Подписка «$name»: пропущено подключений: $skipped '
+          'При обновлении подписки пропущено подключений — $skipped '
           '(неподдерживаемые или некорректные)',
           source: 'subscription',
         );
@@ -208,87 +253,192 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
     );
   }
 
+  /// Explicit additions may create a subscription. Refreshes must always
+  /// carry the original snapshot, including when reusing a failed request.
   Future<SubscriptionRefreshResult> addSubscriptionFromUrl(
     String url, {
     String? name,
     bool allowSelfSigned = false,
   }) async {
+    final original = (await future).subscriptions
+        .where((s) => s.url == url)
+        .firstOrNull;
+    return _downloadSubscription(
+      url,
+      original,
+      name: name,
+      allowSelfSigned: allowSelfSigned,
+    );
+  }
+
+  Future<SubscriptionRefreshResult> refreshSubscription(
+    Subscription original, {
+    bool allowSelfSigned = false,
+  }) => _downloadSubscription(
+    original.url,
+    original,
+    allowSelfSigned: allowSelfSigned,
+  );
+
+  Future<SubscriptionRefreshResult> replaceSubscriptionUrl(
+    String id,
+    String url, {
+    String? expectedUrl,
+  }) async {
+    final original = (await future).subscriptions
+        .where((s) => s.id == id)
+        .firstOrNull;
+    if (original == null ||
+        (expectedUrl != null && original.url != expectedUrl)) {
+      return const SubscriptionRefreshResult.superseded();
+    }
+    return _downloadSubscription(url, original);
+  }
+
+  static bool _sameSubscription(
+    ConfigState current,
+    Subscription original, {
+    bool editing = false,
+  }) => current.subscriptions.any(
+    (s) =>
+        s.id == original.id &&
+        s.url == original.url &&
+        s.createdAt == original.createdAt &&
+        (editing || s.lastFetchedAt == original.lastFetchedAt),
+  );
+
+  Future<SubscriptionRefreshResult> _downloadSubscription(
+    String url,
+    Subscription? original, {
+    String? name,
+    bool allowSelfSigned = false,
+  }) async {
+    const superseded = SubscriptionRefreshResult.superseded();
+    final replacing = original != null && original.url != url;
+    final key = original?.id ?? 'add:$url';
+
+    // Re-reading by URL alone would recreate a deleted or replaced entry.
+    // Also skip retries when the same entry has already refreshed elsewhere.
+    bool matches(ConfigState current) => original == null
+        ? !current.subscriptions.any((s) => s.url == url)
+        : _sameSubscription(current, original, editing: replacing);
+    void checkDuplicate(ConfigState current) {
+      if (replacing && current.subscriptions.any((s) => s.url == url)) {
+        throw _DuplicateSubscriptionUrl();
+      }
+    }
+
+    final initial = await future;
+    if (!matches(initial) ||
+        (!replacing && _inFlight[key]?.replacing == true)) {
+      return superseded;
+    }
     if (!ImportService.validUrl(url)) {
       throw const FormatException('Неверный URL подписки');
     }
-    final initial = await future;
-    final original = initial.subscriptions
-        .where((s) => s.url == url)
-        .firstOrNull;
-    final generation = (_refreshGeneration[url] ?? 0) + 1;
-    _refreshGeneration[url] = generation;
-    final fetched = await _fetcher(allowSelfSigned: allowSelfSigned)(url);
-    final (usable, skipped) = await _usable(fetched);
-    await _commit((current) {
-      if (_refreshGeneration[url] != generation) return current;
-      final existing = current.subscriptions
-          .where((s) => s.url == url)
-          .firstOrNull;
-      if (original != null && existing?.id != original.id) return current;
-      final subId = existing?.id ?? const Uuid().v4();
-      final old = {
-        for (final c in current.configs.where((c) => c.subscriptionId == subId))
-          c.connectionIdentity: c,
-      };
-      final keys = <String>{};
-      final fresh = usable.where((c) => keys.add(c.connectionIdentity)).map((
-        c,
-      ) {
-        final previous = old[c.connectionIdentity];
-        return c.copyWith(
-          id: previous?.id,
-          subscriptionId: subId,
-          latencyMs: previous?.latencyMs,
-          lastPingedAt: previous?.lastPingedAt,
-          probeStatus: previous?.probeStatus ?? ProbeStatus.unknown,
-          lastSuccessfulLatencyMs: previous?.lastSuccessfulLatencyMs,
-          lastSuccessfulPingAt: previous?.lastSuccessfulPingAt,
+    checkDuplicate(initial);
+    final request = (ticket: Object(), replacing: replacing);
+    _inFlight[key] = request;
+    bool isCurrent() =>
+        ref.mounted && _inFlight[key] == request && matches(state.requireValue);
+
+    try {
+      final fetched = await _fetcher(
+        allowSelfSigned: allowSelfSigned,
+        beforeRequest: () {
+          // User settings and device identity may have taken time to load.
+          final pending = _inFlight[key];
+          if (!ref.mounted ||
+              pending == null ||
+              !matches(state.requireValue) ||
+              (pending != request && (pending.replacing || replacing))) {
+            throw const _ObsoleteSubscription();
+          }
+          checkDuplicate(state.requireValue);
+        },
+      )(url);
+      if (!isCurrent()) return superseded;
+      final (usable, skipped) = await _usable(fetched);
+      var result = superseded;
+      await _commit((current) {
+        if (_inFlight[key] != request || !matches(current)) return current;
+        checkDuplicate(current);
+        final existing = current.subscriptions
+            .where((s) => s.id == original?.id)
+            .firstOrNull;
+        final subId = existing?.id ?? const Uuid().v4();
+        final old = {
+          for (final c in current.configs.where(
+            (c) => c.subscriptionId == subId,
+          ))
+            c.connectionIdentity: c,
+        };
+        final keys = <String>{};
+        final fresh = usable.where((c) => keys.add(c.connectionIdentity)).map((
+          c,
+        ) {
+          final previous = old[c.connectionIdentity];
+          return c.copyWith(
+            id: previous?.id,
+            subscriptionId: subId,
+            latencyMs: previous?.latencyMs,
+            lastPingedAt: previous?.lastPingedAt,
+            probeStatus: previous?.probeStatus ?? ProbeStatus.unknown,
+            lastSuccessfulLatencyMs: previous?.lastSuccessfulLatencyMs,
+            lastSuccessfulPingAt: previous?.lastSuccessfulPingAt,
+          );
+        }).toList();
+        final sub = Subscription(
+          id: subId,
+          name:
+              name ??
+              existing?.name ??
+              fetched.profileTitle ??
+              Uri.parse(url).host,
+          url: url,
+          createdAt: existing?.createdAt ?? DateTime.now(),
+          lastFetchedAt: DateTime.now(),
+          expireAt: fetched.expireAt,
+          uploadBytes: fetched.uploadBytes,
+          downloadBytes: fetched.downloadBytes,
+          totalBytes: fetched.totalBytes,
+          announce: fetched.announce,
+          announceUrl: fetched.announceUrl,
         );
-      }).toList();
-      final sub = Subscription(
-        id: subId,
-        name:
-            name ??
-            existing?.name ??
-            fetched.profileTitle ??
-            Uri.parse(url).host,
-        url: url,
-        createdAt: existing?.createdAt ?? DateTime.now(),
-        lastFetchedAt: DateTime.now(),
-        expireAt: fetched.expireAt,
-        uploadBytes: fetched.uploadBytes,
-        downloadBytes: fetched.downloadBytes,
-        totalBytes: fetched.totalBytes,
-        announce: fetched.announce,
-        announceUrl: fetched.announceUrl,
-      );
-      final configs = [
-        ...current.configs.where((c) => c.subscriptionId != subId),
-        ...fresh,
-      ];
-      final active = current.activeConfig;
-      final carried = active?.subscriptionId == subId
-          ? matchRefreshedConfig(active!, fresh)?.id
-          : current.activeConfigId;
-      return current.copyWith(
-        configs: configs,
-        subscriptions: [
-          ...current.subscriptions.where((s) => s.id != subId),
-          sub,
-        ],
-        activeConfigId:
-            carried ??
-            (active == null && original == null ? fresh.first.id : null),
-        clearActive: active != null && carried == null,
-      );
-    });
-    _logSkipped(name ?? original?.name ?? fetched.profileTitle ?? '', skipped);
-    return SubscriptionRefreshResult(configs: usable.length, skipped: skipped);
+        final active = current.activeConfig;
+        final carried = active?.subscriptionId == subId
+            ? matchRefreshedConfig(active!, fresh)?.id
+            : current.activeConfigId;
+        result = SubscriptionRefreshResult(
+          configs: fresh.length,
+          skipped: skipped + usable.length - fresh.length,
+        );
+        return current.copyWith(
+          configs: [
+            ...current.configs.where((c) => c.subscriptionId != subId),
+            ...fresh,
+          ],
+          subscriptions: [
+            for (final item in current.subscriptions)
+              item.id == subId ? sub : item,
+            if (existing == null) sub,
+          ],
+          activeConfigId:
+              carried ??
+              (active == null && original == null ? fresh.first.id : null),
+          clearActive: active != null && carried == null,
+        );
+      });
+      if (ref.mounted) _logSkipped(result.skipped);
+      return result;
+    } on _ObsoleteSubscription {
+      return superseded;
+    } catch (_) {
+      if (!isCurrent()) return superseded;
+      rethrow;
+    } finally {
+      if (_inFlight[key] == request) _inFlight.remove(key);
+    }
   }
 
   Future<void> renameSubscription(String id, String name) => _commit(
@@ -299,62 +449,9 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
     ),
   );
 
-  Future<void> replaceSubscriptionUrl(String id, String url) async {
-    if (!ImportService.validUrl(url)) {
-      throw const FormatException('Неверный URL подписки');
-    }
-    final original = (await future).subscriptions
-        .where((s) => s.id == id)
-        .first;
-    final generation = (_refreshGeneration['replace:$id'] ?? 0) + 1;
-    _refreshGeneration['replace:$id'] = generation;
-    final fetched = await _fetcher()(url);
-    final (usable, skipped) = await _usable(fetched);
-    await _commit((c) {
-      if (_refreshGeneration['replace:$id'] != generation ||
-          !c.subscriptions.any((s) => s.id == id && s.url == original.url)) {
-        return c;
-      }
-      _refreshGeneration[original.url] =
-          (_refreshGeneration[original.url] ?? 0) + 1;
-      final configs = usable
-          .map((e) => e.copyWith(subscriptionId: id))
-          .toList();
-      final selected = c.activeConfig?.subscriptionId == id;
-      final active = selected
-          ? matchRefreshedConfig(c.activeConfig!, configs)?.id
-          : c.activeConfigId;
-      return c.copyWith(
-        configs: [
-          ...c.configs.where((e) => e.subscriptionId != id),
-          ...configs,
-        ],
-        subscriptions: c.subscriptions
-            .map(
-              (s) => s.id != id
-                  ? s
-                  : Subscription.fromJson({
-                      ...s.toJson(),
-                      'url': url,
-                      'lastFetchedAt': DateTime.now().toIso8601String(),
-                    }),
-            )
-            .toList(),
-        activeConfigId: active,
-        clearActive: selected && active == null,
-      );
-    });
-    _logSkipped(original.name, skipped);
-  }
-
   Future<void> removeSubscription(String id) async {
     await _commit((c) {
-      _refreshGeneration['replace:$id'] =
-          (_refreshGeneration['replace:$id'] ?? 0) + 1;
-      final sub = c.subscriptions.where((s) => s.id == id).firstOrNull;
-      if (sub != null) {
-        _refreshGeneration[sub.url] = (_refreshGeneration[sub.url] ?? 0) + 1;
-      }
+      _inFlight.remove(id);
       return c.copyWith(
         configs: c.configs.where((e) => e.subscriptionId != id).toList(),
         subscriptions: c.subscriptions.where((s) => s.id != id).toList(),
@@ -364,28 +461,60 @@ class ConfigNotifier extends AsyncNotifier<ConfigState> {
     });
   }
 
-  Future<void> refreshStaleSubscriptions({int intervalHours = 6}) async {
-    final current = await future;
-    for (final sub in current.subscriptions) {
-      if (sub.lastFetchedAt != null &&
-          DateTime.now().difference(sub.lastFetchedAt!) <=
-              Duration(hours: intervalHours)) {
-        continue;
-      }
-      if (!(await future).subscriptions.any((s) => s.id == sub.id)) continue;
+  Future<SubscriptionRefreshSummary> refreshSubscriptions({
+    List<Subscription>? only,
+  }) async {
+    final targets = only ?? (await future).subscriptions;
+    var updated = 0, superseded = 0, skippedConfigs = 0;
+    final failed = <Subscription>[];
+    for (final sub in targets) {
+      if (!ref.mounted) break;
       try {
-        await addSubscriptionFromUrl(sub.url);
-      } catch (e) {
-        // The working snapshot is kept; the failure must still be visible.
+        final result = await refreshSubscription(sub);
+        if (result.applied) {
+          updated++;
+          skippedConfigs += result.skipped;
+        } else {
+          superseded++;
+        }
+      } catch (error) {
+        if (!ref.mounted) break;
+        failed.add(sub);
         ref
             .read(logServiceProvider.notifier)
             .addWarning(
-              'Не удалось обновить подписку «${sub.name}»: '
-              '${e is FormatException ? e.message : e}',
+              'Обновление подписки. ${subscriptionFailureMessage(error)}',
               source: 'subscription',
             );
       }
     }
+    // An early failure can become obsolete while later items are downloading.
+    if (ref.mounted && failed.isNotEmpty) {
+      final current = state.requireValue;
+      final before = failed.length;
+      failed.removeWhere((sub) => !_sameSubscription(current, sub));
+      superseded += before - failed.length;
+    }
+    return SubscriptionRefreshSummary(
+      updated: updated,
+      superseded: superseded,
+      skippedConfigs: skippedConfigs,
+      failed: List.unmodifiable(failed),
+    );
+  }
+
+  Future<SubscriptionRefreshSummary> refreshStaleSubscriptions({
+    int intervalHours = 6,
+  }) async {
+    final current = await future;
+    final cutoff = DateTime.now().subtract(Duration(hours: intervalHours));
+    return refreshSubscriptions(
+      only: [
+        for (final sub in current.subscriptions)
+          if (sub.lastFetchedAt == null || sub.lastFetchedAt!.isBefore(cutoff))
+            sub,
+      ],
+    );
   }
 
   static VpnConfig? matchRefreshedConfig(

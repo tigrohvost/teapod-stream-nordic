@@ -7,7 +7,6 @@ import '../core/models/connections_bundle.dart';
 import '../core/services/log_service.dart';
 import '../core/services/profile_storage_service.dart';
 import '../core/services/settings_service.dart';
-import 'settings_provider.dart';
 import 'config_provider.dart';
 
 class ProfileState {
@@ -117,14 +116,9 @@ class ProfileNotifier extends AsyncNotifier<ProfileState> {
     final profile = _current?.activeProfile;
     if (profile == null) return;
     await SettingsService().save(profile.settings, updateProfile: false);
-    ref.invalidate(settingsProvider);
-    await ref.read(settingsProvider.future);
   }
 
   Future<void> createProfile(String name, {bool copyFromCurrent = true}) async {
-    final settings = copyFromCurrent
-        ? await ref.read(settingsProvider.future)
-        : const AppSettings();
     await _commit(
       (s) => (
         profiles: [
@@ -132,7 +126,11 @@ class ProfileNotifier extends AsyncNotifier<ProfileState> {
           Profile(
             id: 'profile_${DateTime.now().microsecondsSinceEpoch}',
             name: name,
-            settings: settings,
+            settings: copyFromCurrent
+                ? s.profiles
+                      .firstWhere((p) => p.id == s.activeProfileId)
+                      .settings
+                : const AppSettings(),
             createdAt: DateTime.now(),
           ),
         ],
@@ -172,21 +170,6 @@ class ProfileNotifier extends AsyncNotifier<ProfileState> {
       revision: s.revision,
     ),
   );
-
-  Future<void> syncActiveSettings(AppSettings settings, {String? profileId}) =>
-      _commit(
-        (s) => (
-          profiles: s.profiles
-              .map(
-                (p) => p.id == (profileId ?? s.activeProfileId)
-                    ? p.copyWith(settings: settings)
-                    : p,
-              )
-              .toList(),
-          activeProfileId: s.activeProfileId,
-          revision: s.revision,
-        ),
-      );
 
   ProfileBundle exportBundle(String id, {bool includeConnections = false}) {
     final profile = _current!.profiles.firstWhere((p) => p.id == id);
@@ -318,8 +301,6 @@ class ProfileNotifier extends AsyncNotifier<ProfileState> {
     if (active?.id == id) {
       // BootReceiver reads the preferences mirror, not the profile snapshot.
       await SettingsService().save(active!.settings, updateProfile: false);
-      ref.invalidate(settingsProvider);
-      await ref.read(settingsProvider.future);
     }
     return id;
   }

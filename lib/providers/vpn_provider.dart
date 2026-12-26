@@ -33,6 +33,10 @@ class VpnState2 {
   /// null — соединение не активно или отпечаток неизвестен.
   final String? appliedFingerprint;
 
+  /// Local plan identity reported by Android. Never export or log this value.
+  /// Older saved sessions may have no identity at all.
+  final String? appliedServerIdentity;
+
   const VpnState2({
     this.connectionState = VpnState.disconnected,
     this.stats = const VpnStats(),
@@ -44,6 +48,7 @@ class VpnState2 {
     this.activeSocksUser = '',
     this.activeSocksPassword = '',
     this.appliedFingerprint,
+    this.appliedServerIdentity,
   });
 
   bool get isConnected => connectionState == VpnState.connected;
@@ -74,7 +79,8 @@ class VpnState2 {
     int? activeSocksPort,
     String? activeSocksUser,
     String? activeSocksPassword,
-    String? appliedFingerprint,
+    Object? appliedFingerprint = _keep,
+    Object? appliedServerIdentity = _keep,
   }) {
     return VpnState2(
       connectionState: connectionState ?? this.connectionState,
@@ -86,7 +92,12 @@ class VpnState2 {
       activeSocksPort: activeSocksPort ?? this.activeSocksPort,
       activeSocksUser: activeSocksUser ?? this.activeSocksUser,
       activeSocksPassword: activeSocksPassword ?? this.activeSocksPassword,
-      appliedFingerprint: appliedFingerprint ?? this.appliedFingerprint,
+      appliedFingerprint: identical(appliedFingerprint, _keep)
+          ? this.appliedFingerprint
+          : appliedFingerprint as String?,
+      appliedServerIdentity: identical(appliedServerIdentity, _keep)
+          ? this.appliedServerIdentity
+          : appliedServerIdentity as String?,
     );
   }
 }
@@ -112,10 +123,12 @@ class VpnNotifier extends Notifier<VpnState2> {
   bool _statsVisible = true;
   bool _statsInFlight = false;
   int _statsGeneration = 0;
+  int _logGeneration = 0;
   int _sessionId = 0;
+  int _syncVersion = 0;
   int _attempt = 0;
   int _statsEvents = 0;
-  String? _pendingFingerprint;
+
   final _probes = ProbeScheduler();
   Timer? _subRefreshTimer;
   bool _isPinging = false;
@@ -158,75 +171,52 @@ class VpnNotifier extends Notifier<VpnState2> {
       _probes.cancel();
     });
 
-    // Auto-refresh subscriptions: timer fires hourly, staleness check uses configured interval
-    _subRefreshTimer = Timer.periodic(const Duration(hours: 1), (_) async {
-      final settings = ref
-          .read(settingsProvider)
-          .maybeWhen(data: (d) => d, orElse: () => null);
-      if (settings?.subAutoRefresh != true) return;
-      try {
-        await ref
-            .read(configProvider.notifier)
-            .refreshStaleSubscriptions(
-              intervalHours: settings!.subAutoRefreshHours,
-            );
-      } catch (e) {
+    // An unavailable log or slow subscription must never delay attaching to
+    // a session started from the tile, boot or another Android activity.
+    Future.microtask(() async {
+      if (!ref.mounted) return;
+      unawaited(syncNativeState());
+      unawaited(_restoreLogs());
+      unawaited(_refreshStaleSubscriptions());
+    });
+    _subRefreshTimer = Timer.periodic(const Duration(hours: 1), (_) {
+      unawaited(_refreshStaleSubscriptions());
+    });
+    return const VpnState2();
+  }
+
+  Future<void> _restoreLogs() async {
+    final generation = _logGeneration;
+    try {
+      final entries = await _engine.getLogs();
+      if (ref.mounted && generation == _logGeneration && entries.isNotEmpty) {
+        ref.read(logServiceProvider.notifier).loadFromEntries(entries);
+      }
+    } catch (_) {
+      if (ref.mounted && generation == _logGeneration) {
         ref
             .read(logServiceProvider.notifier)
-            .addError('Subscription refresh failed: $e');
+            .addWarning('Не удалось прочитать сохранённый журнал.');
       }
-    });
+    }
+  }
 
-    // Sync state on init (for case when VPN is already running from tile/notification)
-    Future.microtask(() async {
-      // Auto-refresh stale subscriptions on startup
-      final settings = ref
-          .read(settingsProvider)
-          .maybeWhen(data: (d) => d, orElse: () => null);
-      if (settings?.subAutoRefresh == true) {
-        // A failed refresh must not skip the state restore below — that left the
-        // UI blind to a running session and the reconnect banner dead.
-        try {
-          await ref
-              .read(configProvider.notifier)
-              .refreshStaleSubscriptions(
-                intervalHours: settings!.subAutoRefreshHours,
-              );
-        } catch (e) {
-          ref
-              .read(logServiceProvider.notifier)
-              .addError('Subscription refresh failed: $e');
-        }
+  Future<void> _refreshStaleSubscriptions() async {
+    try {
+      final settings = await ref.read(settingsProvider.future);
+      if (!ref.mounted || !settings.subAutoRefresh) return;
+      await ref
+          .read(configProvider.notifier)
+          .refreshStaleSubscriptions(
+            intervalHours: settings.subAutoRefreshHours,
+          );
+    } catch (_) {
+      if (ref.mounted) {
+        ref
+            .read(logServiceProvider.notifier)
+            .addWarning('Не удалось обновить подписки.');
       }
-
-      // Restore log history (previous + current session files) even when
-      // disconnected — needed to diagnose failures that ended the last session.
-      final logEntries = await _engine.getLogs();
-      if (logEntries.isNotEmpty) {
-        ref.read(logServiceProvider.notifier).loadFromEntries(logEntries);
-      }
-
-      final vpnState = await _engine.getVpnState();
-      if (!ref.mounted || vpnState.sessionId < _sessionId) return;
-      _sessionId = vpnState.sessionId;
-      if (vpnState.state == VpnState.connected && vpnState.socksPort > 0) {
-        state = VpnState2(
-          connectionState: VpnState.connected,
-          stats: _statsForConnection(vpnState.connectedAtMs),
-          appliedMode: vpnState.mode,
-          appliedSource: vpnState.plan['source'] as String? ?? 'unknown',
-          appliedRevision: vpnState.plan['revision'] as int? ?? 0,
-          appliedFingerprint: vpnState.plan['fingerprint'] as String?,
-          activeSocksPort: vpnState.socksPort,
-          activeSocksUser: vpnState.socksUser,
-          activeSocksPassword: vpnState.socksPassword,
-        );
-        // Also fetch initial stats
-        _loadStatsSnapshot();
-      }
-    });
-
-    return const VpnState2();
+    }
   }
 
   // Android can restart the counters without changing sessionId. A replay
@@ -299,13 +289,12 @@ class VpnNotifier extends Notifier<VpnState2> {
     final type = event['type'] as String?;
     switch (type) {
       case 'state':
+        _syncVersion++;
         final rawValue = event['value'] as String?;
         final isReconnect = rawValue == 'reconnecting';
         final newState = _parseState(rawValue);
         if (newState == VpnState.connected) {
-          final plan =
-              jsonDecode(event['planInfo'] as String? ?? '{}')
-                  as Map<String, dynamic>;
+          final plan = XrayEngine.decodePlan(event['planInfo']);
           final port = event['socksPort'] as int?;
           if (port != null && port > 0) {
             final user = event['socksUser'] as String? ?? '';
@@ -318,6 +307,7 @@ class VpnNotifier extends Notifier<VpnState2> {
               appliedSource: plan['source'] as String? ?? 'unknown',
               appliedRevision: plan['revision'] as int? ?? 0,
               appliedFingerprint: plan['fingerprint'] as String?,
+              appliedServerIdentity: plan['serverIdentity'] as String?,
               activeSocksPort: port,
               activeSocksUser: user,
               activeSocksPassword: pass,
@@ -391,10 +381,8 @@ class VpnNotifier extends Notifier<VpnState2> {
       // A fresh connection clears errors of the attempt; re-adopting a live
       // session (resume, replay) keeps e.g. a rejected-config notice.
       state = state.copyWith(
-        appliedFingerprint: _pendingFingerprint,
         error: state.connectionState == VpnState.connected ? state.error : null,
       );
-      _pendingFingerprint = null;
       _connectedAt ??= DateTime.now();
       _connectTimeout?.cancel();
       _connectTimeout = null;
@@ -447,7 +435,6 @@ class VpnNotifier extends Notifier<VpnState2> {
         nativeState == VpnState.error ||
         nativeState == VpnState.blocked ||
         nativeState == VpnState.stopBlocked) {
-      _pendingFingerprint = null;
       if (state.appliedMode != 'unknown') _lastAppliedMode = state.appliedMode;
       final stopFinished =
           nativeState == VpnState.disconnected && _stopErrorShown;
@@ -527,7 +514,9 @@ class VpnNotifier extends Notifier<VpnState2> {
     );
   }
 
-  Future<void> connect() async {
+  Future<void> connect() => _connect();
+
+  Future<void> _connect({(String, String)? validated}) async {
     if (state.isBusy || state.isConnected) return;
 
     final attempt = ++_attempt;
@@ -550,6 +539,18 @@ class VpnNotifier extends Notifier<VpnState2> {
     final native = await _engine.queryVpnState();
     if (!ref.mounted || attempt != _attempt || state.isConnected) return;
     if (native != null &&
+        (native.state == VpnState.stopBlocked ||
+            native.state == VpnState.disconnecting ||
+            native.state == VpnState.connecting ||
+            native.state == VpnState.recovering ||
+            native.state == VpnState.awaitingPermission)) {
+      _onNativeState(
+        native.state,
+        isReconnect: native.state == VpnState.recovering,
+      );
+      return;
+    }
+    if (native != null &&
         native.state == VpnState.connected &&
         native.socksPort > 0) {
       _connectTimeout?.cancel();
@@ -558,15 +559,34 @@ class VpnNotifier extends Notifier<VpnState2> {
       return;
     }
 
-    final configState = await ref.read(configProvider.future);
-    final config = _resolveEffectiveConfig(configState);
+    await ref.read(configProvider.future);
+    if (!ref.mounted || attempt != _attempt || state.isConnected) return;
+    await ref.read(settingsProvider.future);
+    if (!ref.mounted || attempt != _attempt || state.isConnected) return;
+    final configState = ref.read(configProvider).asData?.value;
+    final config = ref.read(effectiveConfigProvider);
+    final settings = ref.read(settingsProvider).asData?.value;
+    if (settings == null ||
+        configState == null ||
+        (validated != null &&
+            validated !=
+                (
+                  config?.connectionIdentity,
+                  connectionFingerprint(settings),
+                ))) {
+      state = state.copyWith(
+        connectionState: VpnState.disconnected,
+        error: 'Выбор изменился. Проверьте сервер и подключитесь снова.',
+      );
+      return;
+    }
     if (config == null) {
       ref
           .read(logServiceProvider.notifier)
           .addError('No configuration selected');
       state = state.copyWith(
         connectionState: VpnState.error,
-        error: 'No configuration selected',
+        error: 'Выберите сервер',
       );
       _connectTimeout?.cancel();
       _connectTimeout = null;
@@ -587,8 +607,6 @@ class VpnNotifier extends Notifier<VpnState2> {
       return;
     }
 
-    final settings = await ref.read(settingsProvider.future);
-    if (!ref.mounted || attempt != _attempt) return;
     if (!settings.proxyOnly &&
         settings.splitTunnelingEnabled &&
         settings.vpnMode == VpnMode.onlySelected &&
@@ -620,13 +638,12 @@ class VpnNotifier extends Notifier<VpnState2> {
       activeSocksPassword: socksCredentials.password,
     );
 
-    _pendingFingerprint = connectionFingerprint(settings);
     try {
       await _engine.connect(
         config,
         options,
         revision: configState.revision,
-        fingerprint: _pendingFingerprint,
+        fingerprint: connectionFingerprint(settings),
       );
       // Polling is now started in _onNativeState when connected
     } on PlatformException catch (e) {
@@ -649,7 +666,6 @@ class VpnNotifier extends Notifier<VpnState2> {
 
   Future<void> disconnect() async {
     _attempt++;
-    _pendingFingerprint = null;
     _statsGeneration++;
     if (state.connectionState == VpnState.disconnected ||
         state.connectionState == VpnState.disconnecting) {
@@ -717,8 +733,16 @@ class VpnNotifier extends Notifier<VpnState2> {
   /// phantom-connection check in getNativeState). Returns the native state, or
   /// null when it couldn't be read.
   Future<VpnState?> syncNativeState() async {
+    final version = ++_syncVersion;
+    final attempt = _attempt;
     final native = await _engine.queryVpnState();
-    if (native == null || native.sessionId < _sessionId) return null;
+    if (!ref.mounted ||
+        native == null ||
+        native.sessionId < _sessionId ||
+        version != _syncVersion ||
+        attempt != _attempt) {
+      return null;
+    }
     _sessionId = native.sessionId;
     if (native.state == VpnState.connected && native.socksPort > 0) {
       _adoptConnected(native);
@@ -739,6 +763,7 @@ class VpnNotifier extends Notifier<VpnState2> {
       appliedSource: native.plan['source'] as String? ?? 'unknown',
       appliedRevision: native.plan['revision'] as int? ?? 0,
       appliedFingerprint: native.plan['fingerprint'] as String?,
+      appliedServerIdentity: native.plan['serverIdentity'] as String?,
       activeSocksPort: native.socksPort,
       activeSocksUser: native.socksUser,
       activeSocksPassword: native.socksPassword,
@@ -755,11 +780,35 @@ class VpnNotifier extends Notifier<VpnState2> {
     }
   }
 
-  Future<void> reconnectWithNewConfig() async {
-    final settings = await ref.read(settingsProvider.future);
+  /// Validate the exact selection before disturbing a working session.
+  /// A later tap, an AUTO change or a manual stop supersedes this request.
+  Future<void> reconnectWithNewConfig({String? expectedIdentity}) async {
+    if (!ref.mounted || !state.isConnected) return;
     final config = ref.read(effectiveConfigProvider);
     if (config == null) return;
+    final identity = config.connectionIdentity;
+    if (expectedIdentity != null && expectedIdentity != identity) return;
+    final attempt = _attempt;
+    final session = _sessionId;
+    final settings = await ref.read(settingsProvider.future);
+    final fingerprint = connectionFingerprint(settings);
+    bool stillCurrent() =>
+        ref.mounted &&
+        attempt == _attempt &&
+        session == _sessionId &&
+        state.isConnected &&
+        ref.read(effectiveConfigProvider)?.connectionIdentity == identity &&
+        ref.read(settingsProvider).asData?.value != null &&
+        connectionFingerprint(ref.read(settingsProvider).requireValue) ==
+            fingerprint;
+    if (!stillCurrent()) return;
+    if (identity == state.appliedServerIdentity &&
+        (expectedIdentity != null || fingerprint == state.appliedFingerprint)) {
+      if (state.error == _rejectedConfig) state = state.copyWith(error: null);
+      return;
+    }
     try {
+      if (config.validate() != null) throw const FormatException();
       await _engine.validate(
         config,
         _options(config, settings, (
@@ -768,24 +817,25 @@ class VpnNotifier extends Notifier<VpnState2> {
         ), settings.socksPort),
       );
     } catch (_) {
-      state = state.copyWith(
-        error: 'Новая конфигурация отклонена; текущее соединение сохранено',
-      );
+      if (stillCurrent()) state = state.copyWith(error: _rejectedConfig);
       return;
     }
-    if (state.isConnected || state.isConnecting) {
-      await disconnect();
-      // _disconnectTimeout is 10s; wait up to 12s so the forced-disconnect fires first.
-      for (int i = 0; i < 120; i++) {
-        if (!state.isBusy && !state.isConnected) break;
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-      }
+    if (!stillCurrent()) return;
+    await disconnect();
+    // Wait for an explicit stop. A timeout or stopBlocked cannot start a VPN.
+    for (int i = 0; i < 120 && ref.mounted && state.isDisconnecting; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    await connect();
+    if (!ref.mounted ||
+        _attempt != attempt + 1 ||
+        state.connectionState != VpnState.disconnected) {
+      return;
+    }
+    await _connect(validated: (identity, fingerprint));
   }
 
-  VpnConfig? _resolveEffectiveConfig(ConfigState? cs) =>
-      cs == null ? null : ref.read(effectiveConfigProvider);
+  static const _rejectedConfig =
+      'Сервер не переключён. Новая конфигурация отклонена, прежнее соединение сохранено.';
 
   /// True when the config's outbound(s) use xtls-rprx-vision — such outbounds
   /// reject UDP/443, so QUIC must be fast-failed on the TUN side.
@@ -934,7 +984,10 @@ class VpnNotifier extends Notifier<VpnState2> {
         );
   }
 
-  Future<void> clearNativeLogs() => _engine.clearLogs();
+  Future<void> clearNativeLogs() async {
+    await _engine.clearLogs();
+    _logGeneration++;
+  }
 
   VpnState get connectionState => state.connectionState;
 }
@@ -949,6 +1002,23 @@ final vpnConnectionStateProvider = Provider<VpnState>((ref) {
 // Convenience selector for stats
 final vpnStatsProvider = Provider<VpnStats>((ref) {
   return ref.watch(vpnProvider.select((s) => s.stats));
+});
+
+/// Match actual connection parameters, not mutable names, list positions,
+/// database IDs or the latest AUTO leader. Never infer a session from a tap.
+final appliedServerProvider = Provider<VpnConfig?>((ref) {
+  final identity = ref.watch(
+    vpnProvider.select((s) => s.isConnected ? s.appliedServerIdentity : null),
+  );
+  if (identity == null) return null;
+  final selected = ref.watch(effectiveConfigProvider);
+  if (selected?.connectionIdentity == identity) return selected;
+  return ref
+      .watch(configProvider)
+      .value
+      ?.configs
+      .where((c) => c.connectionIdentity == identity)
+      .firstOrNull;
 });
 
 /// true — настройки соединения изменены после подключения,

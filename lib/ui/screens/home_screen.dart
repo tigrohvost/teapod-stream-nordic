@@ -16,6 +16,7 @@ import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../widgets/live_sparkline.dart';
 import '../widgets/pressable.dart';
+import '../widgets/reconnect_banner.dart';
 import '../widgets/server_picker_sheet.dart';
 import 'logs_screen.dart';
 
@@ -161,13 +162,12 @@ class _HeaderStrip extends ConsumerWidget {
               },
             ),
           ),
-          if (pending)
+          if (pending && ref.watch(effectiveConfigProvider) != null)
             IconButton(
               tooltip: 'Переподключить и применить настройки',
               icon: Icon(Icons.sync, color: t.accentText),
               style: IconButton.styleFrom(backgroundColor: t.accentFade),
-              onPressed: () =>
-                  ref.read(vpnProvider.notifier).reconnectWithNewConfig(),
+              onPressed: () => applyConnectionChanges(context, ref),
             ),
           IconButton(
             tooltip: 'Журнал подключения',
@@ -778,7 +778,7 @@ class _TickPainter extends CustomPainter {
   bool shouldRepaint(_TickPainter old) => old.color != color;
 }
 
-class _Metrics extends StatelessWidget {
+class _Metrics extends ConsumerWidget {
   final TeapodTokens t;
   final VpnConfig? config;
   final bool hasServers;
@@ -796,8 +796,18 @@ class _Metrics extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final selected = config;
+    final live = ref.watch(appliedServerProvider);
+    final identity = ref.watch(
+      vpnProvider.select((v) => v.appliedServerIdentity),
+    );
+    final different =
+        connected &&
+        (selected == null || selected.connectionIdentity != identity);
+    final liveName =
+        live?.name ??
+        (identity == null ? 'сервер неизвестен' : 'сервер вне списка');
     final ping = selected?.hasFreshProbe(DateTime.now()) == true
         ? selected?.latencyMs
         : null;
@@ -813,13 +823,16 @@ class _Metrics extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, box) {
         final line = MediaQuery.textScalerOf(context).scale(12);
-        final serverHeight = (box.maxHeight * .28).clamp(48.0, 80.0);
+        final serverHeight = (box.maxHeight * .28).clamp(
+          different ? math.min(80.0, 18 + line * 2.7) : 48.0,
+          80.0,
+        );
         final showHint = serverHeight >= 16 + line * 2.8;
         final label = AppTheme.mono(size: 12, height: 1.15, color: t.textMuted);
         return Column(
           children: [
             Container(
-              height: math.min(serverHeight, box.maxHeight * .5),
+              height: math.min(serverHeight.toDouble(), box.maxHeight * .5),
               decoration: BoxDecoration(
                 border: Border.symmetric(horizontal: BorderSide(color: t.line)),
               ),
@@ -834,52 +847,95 @@ class _Metrics extends StatelessWidget {
                       child: Pressable(
                         onTap: onChoose,
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: different ? 10 : 14,
+                          ),
                           child: Row(
                             children: [
                               Expanded(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: AppTheme.sans(
-                                          size: 16,
-                                          height: 1.1,
-                                          weight: FontWeight.w600,
-                                          color: t.text,
-                                        ),
+                                child: different
+                                    ? Column(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              'Сейчас · $liveName',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTheme.sans(
+                                                size: 13,
+                                                height: 1.1,
+                                                weight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Flexible(
+                                            child: Text(
+                                              selected == null
+                                                  ? name
+                                                  : 'Выбран · $name',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTheme.sans(
+                                                size: 13,
+                                                height: 1.1,
+                                                color: t.accentText,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      )
+                                    : Column(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTheme.sans(
+                                                size: 16,
+                                                height: 1.1,
+                                                weight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                          ),
+                                          if (showHint && selected != null) ...[
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              '${connected ? 'Сейчас' : 'Выбран'} · $protocol · ${selected.address}:${selected.port}',
+                                              style: label,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ],
+                                        ],
                                       ),
-                                    ),
-                                    if (showHint && selected != null) ...[
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        'Выбран · $protocol · ${selected.address}:${selected.port}',
-                                        style: label,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ],
-                                  ],
+                              ),
+                              if (!different || line <= 18) ...[
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.chevron_right,
+                                  size: 20,
+                                  color: t.textDim,
                                 ),
-                              ),
-                              const SizedBox(width: 4),
-                              Icon(
-                                Icons.chevron_right,
-                                size: 20,
-                                color: t.textDim,
-                              ),
+                              ],
                             ],
                           ),
                         ),
                       ),
                     ),
                   ),
-                  if (managed)
+                  if (managed && !different)
                     IconButton(
                       tooltip: 'Управляемая конфигурация',
                       icon: Icon(
@@ -893,7 +949,28 @@ class _Metrics extends StatelessWidget {
                         'Маршруты и DNS применяются локально. TLS fingerprint задаёт подписка.',
                       ),
                     ),
-                  if (selected != null)
+                  if (different && selected != null)
+                    SizedBox(
+                      width: (box.maxWidth * .30).clamp(88.0, 135.0),
+                      height: double.infinity,
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          backgroundColor: t.accentFade,
+                          shape: const RoundedRectangleBorder(),
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        onPressed: () => applyConnectionChanges(context, ref),
+                        child: _FitLine(
+                          'Применить',
+                          style: AppTheme.sans(
+                            size: 13,
+                            weight: FontWeight.w600,
+                            color: t.accentText,
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (selected != null)
                     Container(
                       width: box.maxWidth * .27,
                       padding: const EdgeInsets.symmetric(horizontal: 8),
