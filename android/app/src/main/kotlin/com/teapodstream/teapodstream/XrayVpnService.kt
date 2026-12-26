@@ -990,18 +990,11 @@ class XrayVpnService : VpnService() {
 
     private fun startStatsMonitoring() {
         val owner = sessionId
+        resetStats()
         var lastUp = 0L
         var lastDown = 0L
+        // Both ends of the first interval must use the same monotonic clock.
         var lastTime = android.os.SystemClock.elapsedRealtime()
-
-        totalUpload = 0
-        totalDownload = 0
-        lastUploadSpeed = 0
-        lastDownloadSpeed = 0
-        lastUp = 0
-        lastDown = 0
-        lastTime = System.currentTimeMillis()
-        synchronized(statsHistory) { statsHistory.clear() }
 
         statsThread = Thread {
             while (isRunning.get() && coordinator.isCurrent(owner)) {

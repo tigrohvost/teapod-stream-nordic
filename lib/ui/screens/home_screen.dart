@@ -88,7 +88,7 @@ class HomeScreen extends ConsumerWidget {
                   return Column(
                     children: [
                       Expanded(child: hero),
-                      SizedBox(height: metricsHeight, child: metrics),
+                      SizedBox(height: metricsHeight.toDouble(), child: metrics),
                     ],
                   );
                 },
@@ -416,7 +416,7 @@ class _StateInfo extends ConsumerWidget {
         );
         if (action == null) return content;
         return Semantics(
-          label: actionLabel ?? caption,
+          label: actionLabel ?? '$title. $caption',
           button: true,
           onTap: action,
           excludeSemantics: true,
