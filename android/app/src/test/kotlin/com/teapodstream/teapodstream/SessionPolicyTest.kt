@@ -73,6 +73,65 @@ class SessionPolicyTest {
         assertEquals(1, count.get())
     }
 
+    @Test fun manualStopWinsWhileReconnectIsPreparingToRestart() {
+        val c = SessionCoordinator()
+        val owner = c.invalidate()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempted = CompletableFuture<Long?>()
+        c.reconnect(owner) {
+            entered.countDown()
+            resume.await()
+            attempted.complete(c.advanceIfCurrent(owner))
+        }
+        val stopped = try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            c.invalidate()
+        } finally {
+            resume.countDown()
+        }
+        assertNull(attempted.get(2, TimeUnit.SECONDS))
+        assertTrue(c.isCurrent(stopped))
+    }
+
+    @Test fun newGenerationReconnectSurvivesAnOlderQueuedRequestAndStillCoalesces() {
+        val c = SessionCoordinator()
+        val first = c.invalidate()
+        val unblockQueue = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = mutableListOf<Long>()
+        c.execute { unblockQueue.await() }
+        val second = try {
+            c.reconnect(first) { calls.add(first) }
+            val next = requireNotNull(c.advanceIfCurrent(first))
+            assertEquals(first + 1, next)
+            assertNull(c.advanceIfCurrent(first))
+            c.reconnect(next) {
+                calls.add(next)
+                entered.countDown()
+                release.await()
+            }
+            c.reconnect(next) { calls.add(next) }
+            next
+        } finally {
+            unblockQueue.countDown()
+        }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            // The first request's finally block must not have cleared the second.
+            c.reconnect(first) { calls.add(first) }
+            c.reconnect(second) { calls.add(second) }
+        } finally {
+            release.countDown()
+        }
+        c.execute {}.get(2, TimeUnit.SECONDS)
+        assertEquals(listOf(second), calls)
+        c.reconnect(second) { calls.add(second) }
+        c.execute {}.get(2, TimeUnit.SECONDS)
+        assertEquals(listOf(second, second), calls)
+    }
+
     @Test fun deeplinksSurviveLateListenerUntilAcknowledgement() {
         val links = PendingDeeplinks()
         links.enqueue("1", "teapod://import/a")

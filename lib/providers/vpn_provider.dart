@@ -18,8 +18,11 @@ import '../protocols/xray/xray_engine.dart';
 import 'settings_provider.dart';
 import 'config_provider.dart';
 
+typedef TunnelSession = ({int sessionId, int connectedAtMs});
+
 class VpnState2 {
   final VpnState connectionState;
+  final TunnelSession? activeSession;
   final VpnStats stats;
   final String? error;
   final String appliedMode;
@@ -39,6 +42,7 @@ class VpnState2 {
 
   const VpnState2({
     this.connectionState = VpnState.disconnected,
+    this.activeSession,
     this.stats = const VpnStats(),
     this.error,
     this.appliedMode = 'unknown',
@@ -71,6 +75,7 @@ class VpnState2 {
   /// copyWith every second and must not wipe a visible error.
   VpnState2 copyWith({
     VpnState? connectionState,
+    TunnelSession? activeSession,
     VpnStats? stats,
     Object? error = _keep,
     String? appliedMode,
@@ -84,6 +89,7 @@ class VpnState2 {
   }) {
     return VpnState2(
       connectionState: connectionState ?? this.connectionState,
+      activeSession: activeSession ?? this.activeSession,
       stats: stats ?? this.stats,
       error: identical(error, _keep) ? this.error : error as String?,
       appliedMode: appliedMode ?? this.appliedMode,
@@ -121,7 +127,7 @@ class VpnNotifier extends Notifier<VpnState2> {
   Timer? _disconnectTimeout;
   bool _appActive = true;
   bool _statsVisible = true;
-  bool _statsInFlight = false;
+  int? _statsInFlightGeneration;
   int _statsGeneration = 0;
   int _logGeneration = 0;
   int _sessionId = 0;
@@ -219,34 +225,44 @@ class VpnNotifier extends Notifier<VpnState2> {
     }
   }
 
-  // Android can restart the counters without changing sessionId. A replay
-  // of the same connection, however, must keep the points already received.
-  VpnStats _statsForConnection(int connectedAtMs) {
-    if (connectedAtMs <= 0) {
-      _connectedAt ??= DateTime.now();
-      return state.stats;
-    }
-    if (_connectedAt?.millisecondsSinceEpoch == connectedAtMs) {
-      return state.stats;
-    }
-    _connectedAt = DateTime.fromMillisecondsSinceEpoch(connectedAtMs);
+  // A handover can skip the intermediate reconnecting event while reusing
+  // the same SOCKS endpoint. Reset only when the native session changes.
+  VpnState2 _forConnection(int connectedAtMs) {
+    final previous = state.activeSession;
+    final session = (
+      sessionId: _sessionId,
+      connectedAtMs: connectedAtMs > 0
+          ? connectedAtMs
+          : previous != null && previous.sessionId == _sessionId
+          ? previous.connectedAtMs
+          : 0,
+    );
+    if (_connectedAt != null && previous == session) return state;
+    _connectedAt = session.connectedAtMs > 0
+        ? DateTime.fromMillisecondsSinceEpoch(session.connectedAtMs)
+        : DateTime.now();
     _statsGeneration++; // Discard an outstanding snapshot of the old tunnel.
-    return const VpnStats();
+    return state.copyWith(
+      activeSession: session,
+      stats: const VpnStats(),
+      error: null,
+    );
   }
 
   void _loadStatsSnapshot() {
     // A single snapshot on attach/resume. Subsequent points arrive as events.
     if (!_appActive ||
         !_statsVisible ||
-        _statsInFlight ||
+        _statsInFlightGeneration == _statsGeneration ||
         state.appliedMode == 'proxyOnly') {
       return;
     }
-    _statsInFlight = true;
     final generation = _statsGeneration;
+    _statsInFlightGeneration = generation;
     final events = _statsEvents;
     Future<void>(() async {
       try {
+        if (!ref.mounted || generation != _statsGeneration) return;
         final history = await _engine.getStatsHistory();
         if (ref.mounted &&
             _appActive &&
@@ -256,7 +272,9 @@ class VpnNotifier extends Notifier<VpnState2> {
           _handleStatsHistory({'history': history});
         }
       } finally {
-        _statsInFlight = false;
+        if (_statsInFlightGeneration == generation) {
+          _statsInFlightGeneration = null;
+        }
       }
     });
   }
@@ -301,8 +319,7 @@ class VpnNotifier extends Notifier<VpnState2> {
             final pass = event['socksPassword'] as String? ?? '';
             final connectedAtMs =
                 (event['connectedAtMs'] as num?)?.toInt() ?? 0;
-            state = state.copyWith(
-              stats: _statsForConnection(connectedAtMs),
+            state = _forConnection(connectedAtMs).copyWith(
               appliedMode: event['mode'] as String?,
               appliedSource: plan['source'] as String? ?? 'unknown',
               appliedRevision: plan['revision'] as int? ?? 0,
@@ -473,6 +490,9 @@ class VpnNotifier extends Notifier<VpnState2> {
     final uploadSpeed = (event['uploadSpeed'] as num?)?.toInt() ?? 0;
     final downloadSpeed = (event['downloadSpeed'] as num?)?.toInt() ?? 0;
 
+    final elapsed = _connectedAt == null
+        ? Duration.zero
+        : DateTime.now().difference(_connectedAt!);
     // Always update speed, even if bytes haven't changed (for re-connect)
     state = state.copyWith(
       stats: state.stats.copyWith(
@@ -486,9 +506,7 @@ class VpnNotifier extends Notifier<VpnState2> {
           ),
           SpeedPoint(uploadSpeed: uploadSpeed, downloadSpeed: downloadSpeed),
         ],
-        connectedDuration: _connectedAt != null
-            ? DateTime.now().difference(_connectedAt!)
-            : Duration.zero,
+        connectedDuration: elapsed.isNegative ? Duration.zero : elapsed,
       ),
     );
   }
@@ -757,8 +775,7 @@ class VpnNotifier extends Notifier<VpnState2> {
 
   /// Takes over a session the service already runs, with its real credentials.
   void _adoptConnected(NativeVpnState native) {
-    state = state.copyWith(
-      stats: _statsForConnection(native.connectedAtMs),
+    state = _forConnection(native.connectedAtMs).copyWith(
       appliedMode: native.mode,
       appliedSource: native.plan['source'] as String? ?? 'unknown',
       appliedRevision: native.plan['revision'] as int? ?? 0,

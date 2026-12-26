@@ -3,6 +3,7 @@ import 'dart:async';
 import 'settings_provider.dart';
 import '../core/services/bounded_download.dart';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:socks5_proxy/socks.dart';
 import 'vpn_provider.dart';
@@ -32,19 +33,25 @@ class IpInfoNotifier extends AsyncNotifier<IpInfo?> {
     final proxy = ref.watch(
       vpnProvider.select(
         (v) => v.isConnected
-            ? (v.activeSocksPort, v.activeSocksUser, v.activeSocksPassword)
+            ? (
+                v.activeSocksPort,
+                v.activeSocksUser,
+                v.activeSocksPassword,
+                v.activeSession,
+              )
             : null,
       ),
     );
     if (proxy == null || proxy.$1 <= 0) return null;
-    return _fetch(
+    return fetch(
       socksPort: proxy.$1,
       socksUser: proxy.$2,
       socksPassword: proxy.$3,
     );
   }
 
-  Future<IpInfo?> _fetch({
+  @protected
+  Future<IpInfo?> fetch({
     required int socksPort,
     required String socksUser,
     required String socksPassword,

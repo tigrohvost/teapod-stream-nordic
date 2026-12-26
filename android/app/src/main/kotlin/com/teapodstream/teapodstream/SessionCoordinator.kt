@@ -2,7 +2,6 @@ package com.teapodstream.teapodstream
 
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** The process-wide owner of operations on the singleton native core. */
@@ -18,14 +17,28 @@ internal class SessionCoordinator {
     /** No new session may start: a stop is still draining or the core reported a failed stop. */
     val runtimeBlocked: Boolean get() = stopFailed || stopPending
     private val generation = AtomicLong(0)
-    private val reconnectPending = AtomicBoolean(false)
+    private var reconnectPending: Long? = null // guarded by lock
     fun invalidate(): Long = generation.incrementAndGet()
+    /** An automatic retry cannot claim a generation already invalidated by a stop. */
+    fun advanceIfCurrent(id: Long): Long? =
+        if (generation.compareAndSet(id, id + 1)) id + 1 else null
+
     fun isCurrent(id: Long): Boolean = generation.get() == id
     fun execute(command: () -> Unit): Future<*> = executor.submit(command)
     fun reconnect(id: Long, command: () -> Unit) {
-        if (!isCurrent(id) || !reconnectPending.compareAndSet(false, true)) return
+        synchronized(lock) {
+            if (!isCurrent(id) || reconnectPending == id) return
+            reconnectPending = id
+        }
         execute {
-            try { if (isCurrent(id)) command() } finally { reconnectPending.set(false) }
+            try {
+                if (isCurrent(id)) command()
+            } finally {
+                // The next generation can already have its own reconnect queued.
+                synchronized(lock) {
+                    if (reconnectPending == id) reconnectPending = null
+                }
+            }
         }
     }
 

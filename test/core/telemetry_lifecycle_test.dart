@@ -140,17 +140,48 @@ void main() {
       engine.native = _Engine.connected(now);
       await notifier.syncNativeState();
       expect(container.read(vpnProvider).stats.speedHistory, isEmpty);
-      engine.requests.single.complete([
+      await Future<void>.delayed(Duration.zero);
+      expect(engine.requests, hasLength(2));
+      engine.requests.first.complete([
         {'downloadSpeed': 999},
       ]);
       await Future<void>.delayed(Duration.zero);
       expect(container.read(vpnProvider).stats.speedHistory, isEmpty);
+      // The late completion must not release the newer request's guard.
+      await notifier.syncNativeState();
+      await Future<void>.delayed(Duration.zero);
+      expect(engine.requests, hasLength(2));
+      engine.requests.last.complete([
+        {'downloadSpeed': 4},
+      ]);
+      await Future<void>.delayed(Duration.zero);
       events.add({'type': 'stats', 'sessionId': 1, 'downloadSpeed': 5});
       final stats = container.read(vpnProvider).stats;
-      expect(stats.speedHistory.single.downloadSpeed, 5);
+      expect(stats.speedHistory.map((p) => p.downloadSpeed), [4, 5]);
       expect(stats.connectedDuration, lessThan(const Duration(minutes: 1)));
     },
   );
+
+  test('new session with unchanged endpoint drops stale errors and points', () async {
+    final future = DateTime.now().add(const Duration(minutes: 5)).millisecondsSinceEpoch;
+    final engine = _QueueEngine()..native = _Engine.connected(future);
+    final (container, events) = await _start(engine);
+    events.add({'type': 'stats', 'sessionId': 1, 'downloadSpeed': 8});
+    events.add({'type': 'connectionError', 'sessionId': 1, 'code': 'OLD_ERROR'});
+    expect(container.read(vpnProvider).error, isNotNull);
+    expect(container.read(vpnProvider).stats.connectedDuration, Duration.zero);
+    events.add({
+      'type': 'state',
+      'value': 'connected',
+      'socksPort': 10808,
+      'sessionId': 2,
+      'connectedAtMs': future,
+    });
+    final next = container.read(vpnProvider);
+    expect(next.activeSession, (sessionId: 2, connectedAtMs: future));
+    expect(next.error, isNull);
+    expect(next.stats.speedHistory, isEmpty);
+  });
 
   test('an error shown while connected survives stats ticks', () async {
     final (container, events) = await _start(_Engine());

@@ -141,7 +141,7 @@ void main() {
         profileProvider.overrideWith(_Profiles.new),
         effectiveConfigProvider.overrideWith((ref) => selected),
         pendingReconnectProvider.overrideWith((ref) => pending),
-        appVersionProvider.overrideWith((ref) async => 'v1.6.18-phone'),
+        appVersionProvider.overrideWith((ref) async => 'v1.6.19-phone'),
       ],
       child: child,
     );
@@ -620,7 +620,7 @@ void main() {
         expect(find.byType(Scrollable), findsNothing);
         final log = find.byTooltip('Журнал подключения');
         final graph = find.byType(LiveSparkline);
-        final version = find.text('v1.6.18-phone');
+        final version = find.text('v1.6.19-phone');
         expect(log.hitTestable(), findsOneWidget);
         expect(
           find.byTooltip('Переподключить и применить настройки').hitTestable(),
@@ -812,7 +812,7 @@ void main() {
       await tester.pumpAndSettle();
       final log = find.byTooltip('Журнал подключения');
       expect(
-        tester.getTopLeft(find.text('v1.6.18-phone')).dy,
+        tester.getTopLeft(find.text('v1.6.19-phone')).dy,
         greaterThanOrEqualTo(28),
       );
       expect(

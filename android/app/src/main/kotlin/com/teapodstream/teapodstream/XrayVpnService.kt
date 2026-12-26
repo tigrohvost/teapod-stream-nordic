@@ -72,7 +72,8 @@ class XrayVpnService : VpnService() {
             private set
         const val EXTRA_REQUEST_ID = "request_id"
         fun reserveConnectRequest(): Long =
-            if (activeService?.isRunning?.get() == true && coordinator.isCurrent(sessionId)) sessionId else coordinator.invalidate()
+            if ((activeService?.isRunning?.get() == true || currentNativeState == "reconnecting") &&
+                coordinator.isCurrent(sessionId)) sessionId else coordinator.invalidate()
         fun disconnectActive() {
             userRequestedDisconnect.set(true)
             coordinator.invalidate()
@@ -133,9 +134,6 @@ class XrayVpnService : VpnService() {
         // tun2socks + xray together (1.6.6 allowed 5 s + 3 s); past it the stop keeps
         // running in the background and only new starts wait for it.
         private const val STOP_THREAD_TIMEOUT_MS = 10_000L
-        // A reconnect/always-on/tile start refused while a late stop drained.
-        private val restartAfterStop = AtomicBoolean(false)
-        private const val RECONNECT_DEBOUNCE_MS = 2_000L
         // Failed CONNECT_QUICK reconnects are retried with linear backoff instead of
         // silently leaving the VPN off (and, with kill switch, traffic leaking).
         private const val MAX_RECONNECT_ATTEMPTS = 3
@@ -174,7 +172,9 @@ class XrayVpnService : VpnService() {
     private var statsThread: Thread? = null
     private val isRunning = AtomicBoolean(false)
     @Volatile private var networkCallback: PhysicalNetworks? = null
-    @Volatile private var handoverTarget: Network? = null
+    // Owned by the session queue. A handover always resumes the profile actually running.
+    private var activeSnapshot: NativeSnapshot? = null
+    private var restartAfterStop: NativeSnapshot? = null
     @Volatile private var lastUnderlyingNetwork: Network? = null
     private var prefixProxy: PrefixTcpProxy? = null
     private var dualPath: DualPathRuntime? = null
@@ -188,7 +188,6 @@ class XrayVpnService : VpnService() {
     // Last speed line posted to the connected notification; null forces the next
     // stats tick to post (reset on every state change).
     @Volatile private var lastSpeedNotificationText: String? = null
-    private var pendingNetworkRunnable: Runnable? = null
     private val reconnectAttempts = AtomicInteger(0)
     // Heartbeat reconnects in a row that never saw a successful probe (server
     // unreachable while the network is fine). Drives HeartbeatMonitor's backoff;
@@ -270,10 +269,17 @@ class XrayVpnService : VpnService() {
             intent.getLongExtra(EXTRA_REQUEST_ID, -1) else reserveConnectRequest()
         coordinator.execute {
             if (!coordinator.isCurrent(requestId)) {
-                if (!isRunning.get()) { setState(idleState()); stopSelfResult(startId) }
+                if (!isRunning.get() && currentNativeState != "reconnecting") {
+                    setState(idleState())
+                    stopSelfResult(startId)
+                }
                 return@execute
             }
-            if (isRunning.get()) { replayStateToUi(); return@execute }
+            // An always-on start during a network outage must not replace the pending session.
+            if (isRunning.get() || (currentNativeState == "reconnecting" && sessionId == requestId)) {
+                replayStateToUi()
+                return@execute
+            }
             try {
                 val snapshot = if (intent?.action == ACTION_CONNECT) {
                     val params = ConnectionParams(
@@ -317,9 +323,8 @@ class XrayVpnService : VpnService() {
 
     /** [persist] records an explicit user disconnect so boot/always-on don't undo it. */
     private fun requestStop(persist: Boolean = true) {
-        if (persist) try { File(filesDir, "user_disconnected.flag").createNewFile() } catch (_: Exception) {}
-        restartAfterStop.set(false)
         coordinator.execute {
+            if (persist) try { File(filesDir, "user_disconnected.flag").createNewFile() } catch (_: Exception) {}
             setState("disconnecting")
             stopVpn(explicit = true)
             closeTunSink()
@@ -332,11 +337,14 @@ class XrayVpnService : VpnService() {
         VpnEventStreamHandler.sendEvent(mapOf("type" to "connectionError", "code" to code, "sessionId" to sessionId))
     }
 
-    private fun startSnapshot(snapshot: NativeSnapshot, requestId: Long, reconnect: Boolean) {
+    private fun startSnapshot(
+        snapshot: NativeSnapshot, requestId: Long, reconnect: Boolean,
+        automatic: Boolean = false, preferred: Network? = null,
+    ) {
         if (!coordinator.isCurrent(requestId)) return
         if (coordinator.stopPending) {
             // Resumed by onLateRuntimeStop once the previous stop leaves the core.
-            if (reconnect) restartAfterStop.set(true)
+            if (reconnect) restartAfterStop = snapshot.copy(revision = requestId)
             throw ConnectionFailure("NATIVE_STOP_TIMEOUT", "Ядро ещё завершает предыдущую сессию")
         }
         if (coordinator.runtimeBlocked) throw ConnectionFailure("NATIVE_STOP_FAILED", "Перезапустите приложение: ядро не завершило остановку")
@@ -349,23 +357,39 @@ class XrayVpnService : VpnService() {
         CoreConfigValidator.validate(snapshot.config)
         if (!coordinator.isCurrent(requestId)) return
         sessionId = requestId
-        userRequestedDisconnect.set(false)
+        if (!automatic) {
+            userRequestedDisconnect.set(false)
+            File(filesDir, "user_disconnected.flag").delete()
+        }
         if (!reconnect) {
             // An explicit connect starts fresh instead of inheriting up to 5 min of backoff.
             reconnectAttempts.set(0)
             unhealthyReconnects.set(0)
         }
-        File(filesDir, "user_disconnected.flag").delete()
         showNotification = p.showNotification
         activePlanInfo = p.planInfo
         val pending = snapshot.copy(revision = requestId)
-        NativeSnapshotStore(filesDir).save(pending, pending = true)
+        if (!automatic) NativeSnapshotStore(filesDir).save(pending, pending = true)
+        activeSnapshot = pending
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val physical = if (p.proxyOnly) null else PhysicalNetworks.snapshot(cm, preferred)
+        if (!p.proxyOnly && physical == null) {
+            setState("reconnecting")
+            log("info", "Ожидание доступной сети")
+            registerNetworkCallback(null, null)
+            return
+        }
         val (user, password) = extractSocksFromConfig(snapshot.config)
         startVpn(snapshot.config, p.socksPort, user, password,
             p.excludedPackages, p.includedPackages, p.vpnMode, p.ssPrefix, p.proxyOnly,
-            p.killSwitch, p.allowIcmp, p.blockQuic, p.ipv6Enabled, p.mtu, reconnect)
+            p.killSwitch, p.allowIcmp, p.blockQuic, p.ipv6Enabled, p.mtu, reconnect, physical)
         if (isRunning.get() && currentNativeState == "connected" && coordinator.isCurrent(requestId)) {
-            NativeSnapshotStore(filesDir).save(pending, pending = false)
+            try {
+                NativeSnapshotStore(filesDir).save(pending, pending = false)
+            } catch (_: Exception) {
+                // The live tunnel and in-memory recovery profile are still valid.
+                log("warning", "Не удалось сохранить профиль для следующего запуска")
+            }
         }
     }
 
@@ -416,6 +440,7 @@ class XrayVpnService : VpnService() {
         ipv6Enabled: Boolean = false,
         mtu: Int = 1500,
         isReconnect: Boolean = false,
+        physical: Network?,
     ) {
         if (!isRunning.compareAndSet(false, true)) {
             log("info", "startVpn skipped: VPN already running")
@@ -440,8 +465,6 @@ class XrayVpnService : VpnService() {
 
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
-            val physical = if (proxyOnly) null else PhysicalNetworks.snapshot(cm, handoverTarget)
-            handoverTarget = null
             lastUnderlyingNetwork = physical
             val initialLink = physical?.let { cm.getLinkProperties(it) }
             // Enable prefix proxy only when the ss:// URL contains ?prefix=.
@@ -571,7 +594,7 @@ class XrayVpnService : VpnService() {
             } else {
                 try { previousTun?.close() } catch (_: Exception) {}
             }
-            val willRetry = isReconnect && !userRequestedDisconnect.get()
+            val willRetry = isReconnect && coordinator.isCurrent(startOwner) && !userRequestedDisconnect.get()
                     && reconnectAttempts.incrementAndGet() <= MAX_RECONNECT_ATTEMPTS
             // On final failure with kill switch keep the sink (explicit=false) so
             // traffic stays blocked instead of silently leaking past the VPN.
@@ -583,9 +606,7 @@ class XrayVpnService : VpnService() {
                 // Scheduled rather than slept on the session queue, so a disconnect
                 // never waits behind it; disconnect/destroy invalidate startOwner.
                 networkChangeHandler.postDelayed({
-                    if (coordinator.isCurrent(startOwner) && !userRequestedDisconnect.get() && !isRunning.get()) {
-                        startService(Intent(this, XrayVpnService::class.java).setAction(ACTION_CONNECT_QUICK))
-                    }
+                    coordinator.reconnect(startOwner) { resumeRecovery(startOwner) }
                 }, delayMs)
             }
         }
@@ -798,14 +819,24 @@ class XrayVpnService : VpnService() {
         explicit: Boolean = false,
         reconnecting: Boolean = false,
     ) {
-        if (!isRunning.compareAndSet(true, false)) return  // idempotent — safe to call multiple times
+        // Waiting for a network has a registered callback but no running core.
+        if (!reconnecting) {
+            activeSnapshot = null
+            restartAfterStop = null
+        }
+        if (!isRunning.compareAndSet(true, false)) {
+            unregisterNetworkCallback()
+            return
+        }
+        if (reconnecting) {
+            _socksCredentials.set(SocksCredentials(0, "", ""))
+            connectedAtMs = 0
+            setState("reconnecting")
+        }
         log("info", "stopVpn: begin (explicit=$explicit, reconnecting=$reconnecting)")
         heartbeat.stop()
         tunModeActive = false
         lastUnderlyingNetwork = null
-        if (!reconnecting) handoverTarget = null
-        pendingNetworkRunnable?.let { networkChangeHandler.removeCallbacks(it) }
-        pendingNetworkRunnable = null
 
         var keptTunAsSink = false
         try {
@@ -884,12 +915,6 @@ class XrayVpnService : VpnService() {
                 // TUN-sink остался открытым (kill switch) — трафик заблокирован,
                 // сообщаем отличимое от disconnected состояние.
                 setState(if (keptTunAsSink) "blocked" else resultState)
-            } else {
-                // Clear credentials so startVpn picks up fresh ones from configFile
-                _socksCredentials.set(SocksCredentials(0, "", ""))
-                // The reconnect can wait up to 30 s for the network; without this the
-                // UI and the tile kept showing "connected" over a torn-down tunnel.
-                setState("reconnecting")
             }
             log("info", "stopVpn: done (state=${if (reconnecting) "reconnecting" else if (keptTunAsSink) "blocked" else resultState})")
         }
@@ -900,8 +925,11 @@ class XrayVpnService : VpnService() {
         log("info", "Native stop finished; new sessions are allowed again")
         if (isRunning.get()) return
         setState(idleState())
-        if (restartAfterStop.getAndSet(false) && !userRequestedDisconnect.get()) {
-            startService(Intent(this, XrayVpnService::class.java).setAction(ACTION_CONNECT_QUICK))
+        val deferred = restartAfterStop ?: return
+        restartAfterStop = null
+        if (coordinator.isCurrent(deferred.revision) && !userRequestedDisconnect.get()) {
+            activeSnapshot = deferred
+            resumeRecovery(deferred.revision)
         }
     }
 
@@ -975,7 +1003,7 @@ class XrayVpnService : VpnService() {
                     return@Thread
                 }
                 log("warning", "TUN stale on wake: no data for ${idleSec}s and probes failed, reconnecting")
-                reconnectInternal()
+                reconnectInternal(owner)
             } catch (_: InterruptedException) {
             } finally {
                 wakeProbeInFlight.set(false)
@@ -1042,21 +1070,23 @@ class XrayVpnService : VpnService() {
             }
         } else null
         lateinit var observer: PhysicalNetworks
-        observer = PhysicalNetworks(cm,networkChangeHandler,physical,initialLink,verify) { candidate ->
-            if (networkCallback === observer && coordinator.isCurrent(owner) && isRunning.get()) {
-                handoverTarget = candidate
-                if (candidate == null) {
-                    lastUnderlyingNetwork = null
-                    setUnderlyingNetworks(emptyArray())
+        observer = PhysicalNetworks(cm, networkChangeHandler, physical, initialLink, verify) { candidate ->
+            coordinator.reconnect(owner) {
+                if (networkCallback !== observer || userRequestedDisconnect.get()) return@reconnect
+                if (physical == null) {
+                    // The only listener during an outage. A fresh snapshot below handles
+                    // a candidate disappearing between its callback and this queued task.
+                    if (candidate != null && !isRunning.get()) resumeRecovery(owner, candidate)
+                } else if (isRunning.get()) {
+                    if (candidate == null) {
+                        lastUnderlyingNetwork = null
+                        try { setUnderlyingNetworks(emptyArray()) } catch (_: SecurityException) {
+                            // The system may already be revoking the old interface.
+                        }
+                    }
+                    log("info", if (candidate == null) "Физическая сеть потеряна" else "Смена физической сети")
+                    restartTunnel(owner, candidate)
                 }
-                log("info", if (candidate == null) "Физическая сеть потеряна"
-                    else "Переход на проверенную физическую сеть")
-                pendingNetworkRunnable?.let { networkChangeHandler.removeCallbacks(it) }
-                val task = Runnable {
-                    if (networkCallback === observer && coordinator.isCurrent(owner) && isRunning.get()) reconnectInternal()
-                }
-                pendingNetworkRunnable = task
-                networkChangeHandler.postDelayed(task, RECONNECT_DEBOUNCE_MS)
             }
         }
         networkCallback = observer
@@ -1069,31 +1099,33 @@ class XrayVpnService : VpnService() {
 
     private fun findPhysicalNetwork(): Network? {
         val cm = getSystemService(ConnectivityManager::class.java)
-        return if (networkCallback != null) lastUnderlyingNetwork
-               else PhysicalNetworks.snapshot(cm,handoverTarget)
+        return if (networkCallback != null) lastUnderlyingNetwork else PhysicalNetworks.snapshot(cm)
     }
 
-    private fun reconnectInternal() {
-        val owner = sessionId
+    private fun reconnectInternal(owner: Long = sessionId) {
         if (userRequestedDisconnect.get() || !isRunning.get()) return
-        coordinator.reconnect(owner) {
-            if (userRequestedDisconnect.get() || !isRunning.get()) return@reconnect
-            val snapshot = try { NativeSnapshotStore(filesDir).load() } catch (_: Exception) { null }
-            if (snapshot == null) { connectionError("INVALID_SNAPSHOT"); return@reconnect }
-            reconnectAttempts.set(0) // each reconnect cycle gets its own retry budget
-            stopVpn(resultState = "connecting", reconnecting = true)
-            val deadline = android.os.SystemClock.elapsedRealtime() + 30_000
-            while (coordinator.isCurrent(owner) && !userRequestedDisconnect.get() &&
-                android.os.SystemClock.elapsedRealtime() < deadline && findPhysicalNetwork() == null) {
-                Thread.sleep(RECONNECT_DEBOUNCE_MS)
-            }
-            if (!coordinator.isCurrent(owner) || userRequestedDisconnect.get()) return@reconnect
-            try { startSnapshot(snapshot, coordinator.invalidate(), true) }
-            catch (e: Exception) {
-                // Keep the cause (EMPTY_ALLOWED_APPS, NATIVE_STOP_TIMEOUT, …) for the UI.
-                connectionError(if (e is ConnectionFailure) e.code else "RECONNECT_FAILED")
-                setState(idleState())
-            }
+        coordinator.reconnect(owner) { restartTunnel(owner, lastUnderlyingNetwork) }
+    }
+
+    private fun restartTunnel(owner: Long, preferred: Network?) {
+        if (userRequestedDisconnect.get() || !isRunning.get() || !coordinator.isCurrent(owner)) return
+        reconnectAttempts.set(0)
+        stopVpn(reconnecting = true)
+        resumeRecovery(owner, preferred)
+    }
+
+    /** Session queue only. Neither a delayed retry nor a late network can undo a disconnect. */
+    private fun resumeRecovery(owner: Long, preferred: Network? = null) {
+        if (userRequestedDisconnect.get() || isRunning.get()) return
+        val snapshot = activeSnapshot ?: return
+        val requestId = coordinator.advanceIfCurrent(owner) ?: return
+        sessionId = requestId
+        unregisterNetworkCallback()
+        try {
+            startSnapshot(snapshot, requestId, reconnect = true, automatic = true, preferred = preferred)
+        } catch (e: Exception) {
+            connectionError(if (e is ConnectionFailure) e.code else "RECONNECT_FAILED")
+            setState(idleState())
         }
     }
 
@@ -1297,7 +1329,7 @@ class XrayVpnService : VpnService() {
     }
 
     private fun updateNotification(uploadSpeed: Long, downloadSpeed: Long) {
-        if (!showNotification) return
+        if (!showNotification || currentNativeState != "connected") return
         // The stats loop calls this every second; re-posting an identical
         // notification (an idle tunnel shows "0 B/s" forever) is pure binder and
         // battery churn. Post only when the visible text actually changes.
