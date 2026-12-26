@@ -5,8 +5,6 @@ import '../core/services/bounded_download.dart';
 import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:socks5_proxy/socks.dart';
-import '../core/interfaces/vpn_engine.dart';
-import '../protocols/xray/xray_engine.dart';
 import 'vpn_provider.dart';
 
 class IpInfo {
@@ -29,28 +27,21 @@ class IpInfoNotifier extends AsyncNotifier<IpInfo?> {
       settingsProvider.select((s) => s.value?.ipLookupEnabled ?? false),
     );
     if (!enabled) return null;
-    final connectionState = ref.watch(vpnConnectionStateProvider);
-    if (connectionState == VpnState.connected) {
-      final vpnState = ref.read(vpnProvider);
-      if (vpnState.activeSocksPort > 0) {
-        return _fetch(
-          socksPort: vpnState.activeSocksPort,
-          socksUser: vpnState.activeSocksUser,
-          socksPassword: vpnState.activeSocksPassword,
-        );
-      }
-    }
-    // Fallback: Quick Tile started VPN — native state may be ahead of Flutter state
-    final engine = XrayEngine();
-    final nativeState = await engine.getVpnState();
-    if (nativeState.state == VpnState.connected && nativeState.socksPort > 0) {
-      return _fetch(
-        socksPort: nativeState.socksPort,
-        socksUser: nativeState.socksUser,
-        socksPassword: nativeState.socksPassword,
-      );
-    }
-    return null;
+    // The notifier also adopts connections started from the Quick Settings
+    // tile. Never ask a stale native session for its IP while disconnecting.
+    final proxy = ref.watch(
+      vpnProvider.select(
+        (v) => v.isConnected
+            ? (v.activeSocksPort, v.activeSocksUser, v.activeSocksPassword)
+            : null,
+      ),
+    );
+    if (proxy == null || proxy.$1 <= 0) return null;
+    return _fetch(
+      socksPort: proxy.$1,
+      socksUser: proxy.$2,
+      socksPassword: proxy.$3,
+    );
   }
 
   Future<IpInfo?> _fetch({
@@ -83,7 +74,9 @@ class IpInfoNotifier extends AsyncNotifier<IpInfo?> {
       req.headers.set(HttpHeaders.userAgentHeader, 'TeapodStream');
       final resp = await req.close().timeout(const Duration(seconds: 10));
       if (resp.statusCode != 200) {
-        throw const HttpException('Внешний IP недоступен');
+        throw HttpException(
+          'Сервис определения IP ответил HTTP ${resp.statusCode}',
+        );
       }
       final body = await readBoundedBody(resp, maxBytes: 65536);
       final json = jsonDecode(body) as Map<String, dynamic>;
@@ -104,4 +97,6 @@ class IpInfoNotifier extends AsyncNotifier<IpInfo?> {
 
 final ipInfoProvider = AsyncNotifierProvider<IpInfoNotifier, IpInfo?>(
   IpInfoNotifier.new,
+  // An optional lookup is retried explicitly from the home screen.
+  retry: (_, _) => null,
 );

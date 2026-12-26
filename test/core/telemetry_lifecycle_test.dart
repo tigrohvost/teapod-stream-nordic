@@ -23,13 +23,14 @@ class _Ip extends IpInfoNotifier {
 class _Engine extends XrayEngine {
   final snapshot = Completer<List<Map<String, int>>>();
   int calls = 0;
-  NativeVpnState native = (
+  NativeVpnState native = connected(0);
+  static NativeVpnState connected(int startMs) => (
     state: VpnState.connected,
     rawState: 'connected',
     socksPort: 10808,
     socksUser: '',
     socksPassword: '',
-    connectedAtMs: 0,
+    connectedAtMs: startMs,
     sessionId: 1,
     mode: 'allExcept',
     plan: {},
@@ -83,6 +84,74 @@ Future<(ProviderContainer, StreamController<dynamic>)> _start(
 }
 
 void main() {
+  test(
+    'recovery resets counters but a connected replay preserves them',
+    () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final engine = _QueueEngine()..native = _Engine.connected(now - 3600000);
+      final (container, events) = await _start(engine);
+      engine.requests.single.complete([
+        {'downloadSpeed': 100},
+      ]);
+      await Future<void>.delayed(Duration.zero);
+      events.add({'type': 'stats', 'sessionId': 1, 'download': 200});
+      expect(container.read(vpnProvider).stats.speedHistory, hasLength(2));
+      events.add({'type': 'state', 'sessionId': 1, 'value': 'reconnecting'});
+      final recovering = container.read(vpnProvider).stats;
+      expect(recovering.speedHistory, isEmpty);
+      expect(recovering.downloadBytes, 0);
+      expect(recovering.connectedDuration, Duration.zero);
+
+      final connected = {
+        'type': 'state',
+        'sessionId': 1,
+        'value': 'connected',
+        'socksPort': 10808,
+        'connectedAtMs': now,
+      };
+      events.add(connected);
+      await Future<void>.delayed(Duration.zero);
+      engine.requests.last.complete([]);
+      await Future<void>.delayed(Duration.zero);
+      events.add({'type': 'stats', 'sessionId': 1, 'downloadSpeed': 7});
+      events.add(connected);
+      final stats = container.read(vpnProvider).stats;
+      expect(stats.speedHistory.single.downloadSpeed, 7);
+      expect(stats.connectedDuration, lessThan(const Duration(minutes: 1)));
+    },
+  );
+
+  test(
+    'sync catches a missed reconnect and rejects a late old snapshot',
+    () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final engine = _QueueEngine()..native = _Engine.connected(now - 3600000);
+      final (container, events) = await _start(engine);
+      events.add({
+        'type': 'statsHistory',
+        'sessionId': 1,
+        'history': [
+          {'downloadSpeed': 100},
+        ],
+      });
+      final notifier = container.read(vpnProvider.notifier);
+      await notifier.syncNativeState();
+      expect(container.read(vpnProvider).stats.speedHistory, hasLength(1));
+      engine.native = _Engine.connected(now);
+      await notifier.syncNativeState();
+      expect(container.read(vpnProvider).stats.speedHistory, isEmpty);
+      engine.requests.single.complete([
+        {'downloadSpeed': 999},
+      ]);
+      await Future<void>.delayed(Duration.zero);
+      expect(container.read(vpnProvider).stats.speedHistory, isEmpty);
+      events.add({'type': 'stats', 'sessionId': 1, 'downloadSpeed': 5});
+      final stats = container.read(vpnProvider).stats;
+      expect(stats.speedHistory.single.downloadSpeed, 5);
+      expect(stats.connectedDuration, lessThan(const Duration(minutes: 1)));
+    },
+  );
+
   test('an error shown while connected survives stats ticks', () async {
     final (container, events) = await _start(_Engine());
     expect(container.read(vpnProvider).isConnected, isTrue);

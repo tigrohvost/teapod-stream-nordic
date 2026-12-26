@@ -1,7 +1,7 @@
 name: teapodstream
 description: "VPN client supporting xray protocol with TUN interface"
 publish_to: 'none'
-version: 1.6.15-phone+10615
+version: 1.6.17-phone+10617
 
 environment:
   sdk: ^3.11.4

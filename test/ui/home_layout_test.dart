@@ -11,6 +11,8 @@ import 'package:teapodstream/app.dart';
 import 'package:teapodstream/core/constants/app_constants.dart';
 import 'package:teapodstream/core/interfaces/vpn_engine.dart';
 import 'package:teapodstream/core/models/vpn_config.dart';
+import 'package:teapodstream/core/models/vpn_stats.dart';
+import 'package:teapodstream/ui/widgets/live_sparkline.dart';
 import 'package:teapodstream/core/services/deeplink_router.dart';
 import 'package:teapodstream/core/services/import_service.dart';
 import 'package:teapodstream/protocols/xray/vless_parser.dart';
@@ -45,13 +47,17 @@ class _Vpn extends VpnNotifier {
 }
 
 class _Settings extends SettingsNotifier {
+  _Settings(this.enabled);
+  final bool enabled;
   @override
-  Future<AppSettings> build() async => const AppSettings();
+  Future<AppSettings> build() async => AppSettings(ipLookupEnabled: enabled);
 }
 
 class _IpInfo extends IpInfoNotifier {
+  _IpInfo(this.lookup);
+  final Future<IpInfo?> Function()? lookup;
   @override
-  Future<IpInfo?> build() async => null;
+  Future<IpInfo?> build() => lookup?.call() ?? Future.value();
 }
 
 class _Configs extends ConfigNotifier {
@@ -93,27 +99,34 @@ void main() {
     Widget child, {
     VpnState2 vpn = const VpnState2(),
     VpnConfig? selected,
+    bool pending = false,
+    bool enabled = true,
+    Future<IpInfo?> Function()? lookup,
   }) {
     return ProviderScope(
       overrides: [
         vpnProvider.overrideWith(() => _Vpn(vpn)),
-        settingsProvider.overrideWith(_Settings.new),
-        ipInfoProvider.overrideWith(_IpInfo.new),
+        settingsProvider.overrideWith(() => _Settings(enabled)),
+        ipInfoProvider.overrideWith(() => _IpInfo(lookup)),
         configProvider.overrideWith(
           () => _Configs(selected == null ? [] : [selected]),
         ),
         profileProvider.overrideWith(_Profiles.new),
         effectiveConfigProvider.overrideWith((ref) => selected),
-        pendingReconnectProvider.overrideWith((ref) => false),
-        appVersionProvider.overrideWith((ref) async => 'v1.6.4'),
+        pendingReconnectProvider.overrideWith((ref) => pending),
+        appVersionProvider.overrideWith((ref) async => 'v1.6.17-phone'),
       ],
       child: child,
     );
   }
 
-  void setPhoneSize(WidgetTester tester, {double width = 360}) {
+  void setPhoneSize(
+    WidgetTester tester, {
+    double width = 360,
+    double height = 800,
+  }) {
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = Size(width, 800);
+    tester.view.physicalSize = Size(width, height);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   }
@@ -126,9 +139,13 @@ void main() {
     Widget screen = const HomeScreen(),
     double keyboard = 0,
     double width = 360,
+    double height = 800,
     VpnConfig? selected,
+    bool pending = false,
+    bool enabled = true,
+    Future<IpInfo?> Function()? lookup,
   }) async {
-    setPhoneSize(tester, width: width);
+    setPhoneSize(tester, width: width, height: height);
     await tester.pumpWidget(
       withOverrides(
         MaterialApp(
@@ -143,6 +160,9 @@ void main() {
           home: RepaintBoundary(key: const Key('capture'), child: screen),
         ),
         vpn: vpn,
+        pending: pending,
+        enabled: enabled,
+        lookup: lookup,
         selected: selected,
       ),
     );
@@ -328,6 +348,150 @@ void main() {
         name:
             'Очень длинное название тестового подключения • сервер для проверки интерфейса',
       );
+  for (final size in const [
+    Size(320, 460), // phone minus Android insets and the bottom tab bar
+    Size(360, 640),
+    Size(412, 800),
+    Size(640, 216), // small landscape content area
+    Size(800, 300),
+  ]) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('home keeps both edges visible at $size × $scale', (
+        tester,
+      ) async {
+        final selected = VpnConfig.fromJson({
+          ...longConfig.toJson(),
+          'rawXrayConfig': '{"outbounds":[{"protocol":"vless"}]}',
+        });
+        await pumpScreen(
+          tester,
+          width: size.width,
+          height: size.height,
+          scale: scale,
+          selected: selected,
+          pending: true,
+          vpn: VpnState2(
+            connectionState: VpnState.connected,
+            appliedMode: 'allExcept',
+            appliedSource: 'managed',
+            stats: VpnStats(
+              uploadSpeedBps: 152300,
+              downloadSpeedBps: 1700000,
+              uploadBytes: 500032,
+              downloadBytes: 201300200,
+              connectedDuration: const Duration(minutes: 32, seconds: 57),
+              speedHistory: List.generate(
+                70,
+                (i) => SpeedPoint(
+                  downloadSpeed: 700000 + (i * i * 2191) % 1200000,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(Scrollable), findsNothing);
+        final log = find.byTooltip('Журнал подключения');
+        final graph = find.byType(LiveSparkline);
+        final version = find.text('v1.6.17-phone');
+        expect(log.hitTestable(), findsOneWidget);
+        expect(
+          find.byTooltip('Переподключить и применить настройки').hitTestable(),
+          findsOneWidget,
+        );
+        expect(
+          find.bySemanticsLabel('отключить').hitTestable(),
+          findsOneWidget,
+        );
+        final graphRect = tester.getRect(graph);
+        expect(graphRect.height, greaterThanOrEqualTo(20));
+        expect(graphRect.bottom, lessThanOrEqualTo(size.height));
+        expect(graphRect.right, lessThanOrEqualTo(size.width));
+        expect(tester.getTopLeft(version).dy, greaterThanOrEqualTo(0));
+        expect(
+          tester.getTopRight(version).dx,
+          lessThanOrEqualTo(tester.getTopLeft(log).dx),
+        );
+        expect(tester.getBottomLeft(log).dy, lessThan(graphRect.top));
+        await tester.drag(graph, const Offset(0, -140));
+        await tester.pump();
+        expect(tester.getRect(graph), graphRect);
+        expect(log.hitTestable(), findsOneWidget);
+        await capture(tester, 'home-live-${size.width.toInt()}-$scale');
+      });
+    }
+  }
+
+  testWidgets('a failed lookup can be retried without changing VPN state', (
+    tester,
+  ) async {
+    var calls = 0;
+    await pumpScreen(
+      tester,
+      selected: longConfig,
+      vpn: const VpnState2(connectionState: VpnState.connected),
+      lookup: () async {
+        if (++calls == 1) throw const SocketException('test timeout');
+        return const IpInfo(ip: '192.0.2.17', countryCode: 'nl', country: 'NL');
+      },
+    );
+    await tester.pump();
+    expect(find.text('ONLINE'), findsOneWidget);
+    expect(find.textContaining('IP недоступен'), findsNothing);
+    await tester.tap(find.text('Проверить IP'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('NL · 192.0.2.17'), findsOneWidget);
+    expect(find.text('ONLINE'), findsOneWidget);
+    expect(calls, 2);
+  });
+
+  testWidgets(
+    'disabled lookup does not contact the IP service or offer retry',
+    (tester) async {
+      var calls = 0;
+      await pumpScreen(
+        tester,
+        vpn: const VpnState2(connectionState: VpnState.connected),
+        enabled: false,
+        lookup: () async {
+          calls++;
+          return null;
+        },
+      );
+      await tester.pump();
+      expect(calls, 0);
+      expect(find.text('Проверить IP'), findsNothing);
+      expect(find.text('— · —'), findsNothing);
+      expect(find.text('ONLINE'), findsOneWidget);
+    },
+  );
+
+  testWidgets('VPN can be stopped even after the selected server was removed', (
+    tester,
+  ) async {
+    await pumpScreen(
+      tester,
+      vpn: const VpnState2(connectionState: VpnState.connected),
+    );
+    await tester.tap(find.bySemanticsLabel('отключить'));
+    await tester.pump();
+    expect(find.text('OFFLINE'), findsOneWidget);
+  });
+
+  testWidgets('the empty server row opens configuration import', (
+    tester,
+  ) async {
+    await pumpScreen(tester);
+    await tester.tap(find.text('Добавить конфигурацию'));
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(HomeScreen)),
+    );
+    expect(container.read(tabIndexProvider), 1);
+  });
+
   for (final width in [320.0, 360.0]) {
     for (final scale in [1.0, 1.5, 2.0]) {
       for (final brightness in Brightness.values) {

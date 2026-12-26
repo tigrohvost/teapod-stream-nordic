@@ -56,9 +56,41 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
     _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
   }
 
+  Future<void> _confirmClear() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: const Text('Очистить журнал?'),
+        content: const Text(
+          'Будут удалены все записи, включая скрытые фильтрами.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Очистить'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    ref.read(logServiceProvider.notifier).clear();
+    await ref.read(vpnProvider.notifier).clearNativeLogs();
+  }
+
   Future<void> _exportLogs() async {
     final srcPath = await ref.read(vpnProvider.notifier).getLogFilePath();
-    if (srcPath == null) return;
+    if (!mounted) return;
+    if (srcPath == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Нет файла журнала для экспорта')),
+      );
+      return;
+    }
     final src = File(srcPath);
     if (!src.existsSync() || src.lengthSync() == 0) {
       if (mounted) {
@@ -177,6 +209,40 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
     final infCount = logs.where((e) => e.level == LogLevel.info).length;
     final dbgCount = logs.where((e) => e.level == LogLevel.debug).length;
 
+    final padding = MediaQuery.paddingOf(context);
+    final size = MediaQuery.sizeOf(context);
+    final width = size.width - padding.horizontal;
+    final textSize = MediaQuery.textScalerOf(context).scale(12);
+    final compact =
+        size.height - padding.vertical < 500 || width < 360 || textSize > 15;
+    final stackedEntry = width < 28 * textSize;
+    final actionStyle = IconButton.styleFrom(
+      minimumSize: const Size.square(48),
+      foregroundColor: t.textDim,
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          style: actionStyle,
+          tooltip: 'Диагностика туннеля',
+          onPressed: () => ref.read(vpnProvider.notifier).dumpTunnelDiag(),
+          icon: const Icon(Icons.monitor_heart_outlined),
+        ),
+        IconButton(
+          style: actionStyle,
+          tooltip: 'Экспорт журнала',
+          onPressed: _exportLogs,
+          icon: const Icon(Icons.upload_file_rounded),
+        ),
+        IconButton(
+          style: actionStyle,
+          tooltip: 'Очистить журнал',
+          onPressed: _confirmClear,
+          icon: const Icon(Icons.delete_sweep_rounded),
+        ),
+      ],
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_autoScroll && mounted) _scrollToBottom();
     });
@@ -185,86 +251,97 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            // ── Console header strip ────────────────────────────
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: t.line)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            if (compact)
+              Row(
                 children: [
-                  Text(
-                    'teapod.stream // logs',
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
+                  if (widget.breadcrumbParent != null ||
+                      Navigator.canPop(context))
+                    IconButton(
+                      tooltip: 'Назад',
+                      onPressed: () => Navigator.maybePop(context),
+                      icon: const Icon(Icons.arrow_back),
+                    ),
+                  Expanded(
+                    child: Tooltip(
+                      message: 'Последняя запись · $lastTs',
+                      child: Text(
+                        'Журнал',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.sans(
+                          size: 14,
+                          weight: FontWeight.w600,
+                          color: t.text,
+                        ),
+                      ),
                     ),
                   ),
-                  Text(
-                    'buf[$bufStr]',
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
-                    ),
-                  ),
+                  actions,
                 ],
+              )
+            else ...[
+              // ── Console header strip ────────────────────────────
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: t.line)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'teapod.stream // logs',
+                      style: AppTheme.mono(
+                        size: 10,
+                        color: t.textMuted,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                    Text(
+                      'buf[$bufStr]',
+                      style: AppTheme.mono(
+                        size: 10,
+                        color: t.textMuted,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            if (widget.breadcrumbParent != null)
-              BreadcrumbBar(
-                t: t,
-                parent: widget.breadcrumbParent!,
-                current: 'logs',
-              ),
+              if (widget.breadcrumbParent != null)
+                BreadcrumbBar(
+                  t: t,
+                  parent: widget.breadcrumbParent!,
+                  current: 'logs',
+                ),
 
-            // ── Hero panel ──────────────────────────────────────
-            HeroPanel(
-              t: t,
-              tagline: 'ЖУРНАЛ · XRAY · TUN2SOCKS',
-              title: 'LOGS',
-              subtitle: Row(
-                children: [
-                  Text(
-                    'last $lastTs · stream live',
-                    style: AppTheme.mono(
-                      size: 11,
-                      color: t.textDim,
-                      letterSpacing: 0.5,
+              // ── Hero panel ──────────────────────────────────────
+              HeroPanel(
+                t: t,
+                tagline: 'ЖУРНАЛ · XRAY · TUN2SOCKS',
+                title: 'LOGS',
+                subtitle: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'last $lastTs · stream live',
+                        style: AppTheme.mono(
+                          size: 11,
+                          color: t.textDim,
+                          letterSpacing: 0.5,
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  _PulseDot(color: t.accent),
-                ],
+                    const SizedBox(width: 8),
+                    _PulseDot(color: t.accent),
+                  ],
+                ),
+                trailing: actions,
               ),
-              trailing: Row(
-                children: [
-                  _IconBtn(
-                    t: t,
-                    icon: Icons.monitor_heart_outlined,
-                    onTap: () =>
-                        ref.read(vpnProvider.notifier).dumpTunnelDiag(),
-                  ),
-                  const SizedBox(width: 6),
-                  _IconBtn(
-                    t: t,
-                    icon: Icons.upload_file_rounded,
-                    onTap: _exportLogs,
-                  ),
-                  const SizedBox(width: 6),
-                  _IconBtn(
-                    t: t,
-                    icon: Icons.delete_sweep_rounded,
-                    onTap: () {
-                      ref.read(logServiceProvider.notifier).clear();
-                      ref.read(vpnProvider.notifier).clearNativeLogs();
-                    },
-                  ),
-                ],
-              ),
-            ),
+            ],
 
             // ── Filter tabs ──────────────────────────────────────
             IntrinsicHeight(
@@ -359,6 +436,32 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
                       itemBuilder: (ctx, i) {
                         final e = filtered[i];
                         final lvlColor = _lvlColor(e.level, t);
+                        final metadata = Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _fmtTs(e.timestamp),
+                              style: AppTheme.mono(
+                                size: 10,
+                                color: t.textMuted,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _lvlTag(e.level),
+                              style: AppTheme.mono(
+                                size: 10,
+                                weight: FontWeight.w700,
+                                color: lvlColor,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                          ],
+                        );
+                        final message = Text(
+                          e.message,
+                          style: AppTheme.mono(size: 10, color: t.text),
+                        );
                         return Container(
                           padding: const EdgeInsets.fromLTRB(10, 6, 20, 6),
                           decoration: BoxDecoration(
@@ -366,84 +469,65 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
                               bottom: BorderSide(color: t.lineSoft),
                             ),
                           ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              SizedBox(
-                                width: 70,
-                                child: Text(
-                                  _fmtTs(e.timestamp),
-                                  style: AppTheme.mono(
-                                    size: 10,
-                                    color: t.textMuted,
-                                  ),
-                                  maxLines: 1,
+                          child: stackedEntry
+                              ? Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [metadata, message],
+                                )
+                              : Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    metadata,
+                                    const SizedBox(width: 12),
+                                    Expanded(child: message),
+                                  ],
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              SizedBox(
-                                width: 28,
-                                child: Text(
-                                  _lvlTag(e.level),
-                                  style: AppTheme.mono(
-                                    size: 10,
-                                    weight: FontWeight.w700,
-                                    color: lvlColor,
-                                    letterSpacing: 0.5,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  e.message,
-                                  style: AppTheme.mono(size: 10, color: t.text),
-                                  softWrap: true,
-                                ),
-                              ),
-                            ],
-                          ),
                         );
                       },
                     ),
             ),
 
             // ── Footer ───────────────────────────────────────────
-            GestureDetector(
-              onTap: () {
-                setState(() => _autoScroll = true);
-                _scrollToBottom();
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  border: Border(top: BorderSide(color: t.line)),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      _autoScroll
-                          ? '● auto-scroll'
-                          : '○ paused — tap to resume',
-                      style: AppTheme.mono(
-                        size: 10,
-                        color: _autoScroll ? t.accentText : t.textMuted,
-                        letterSpacing: 1,
+            Semantics(
+              button: true,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  setState(() => _autoScroll = !_autoScroll);
+                  if (_autoScroll) _scrollToBottom();
+                },
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: t.line)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _autoScroll ? Icons.pause : Icons.arrow_downward,
+                        color: t.accentText,
+                        size: 20,
                       ),
-                    ),
-                    Text(
-                      '${filtered.length} / ${logs.length}',
-                      style: AppTheme.mono(
-                        size: 10,
-                        color: t.textMuted,
-                        letterSpacing: 1,
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _autoScroll ? 'Автопрокрутка' : 'К последним',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.sans(
+                            size: 12,
+                            color: _autoScroll ? t.accentText : t.textMuted,
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      Text(
+                        '${filtered.length}/${logs.length}',
+                        style: AppTheme.mono(size: 10, color: t.textMuted),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -513,33 +597,6 @@ class _FilterTab extends StatelessWidget {
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-// ── Icon button ───────────────────────────────────────────────────
-
-class _IconBtn extends StatelessWidget {
-  final TeapodTokens t;
-  final IconData icon;
-  final VoidCallback? onTap;
-
-  const _IconBtn({required this.t, required this.icon, this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 32,
-        height: 32,
-        decoration: BoxDecoration(border: Border.all(color: t.line)),
-        child: Icon(
-          icon,
-          size: 14,
-          color: onTap != null ? t.textDim : t.textMuted.withAlpha(0x66),
         ),
       ),
     );

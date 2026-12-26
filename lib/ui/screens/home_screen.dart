@@ -1,20 +1,21 @@
-import '../widgets/pressable.dart';
-import '../../core/interfaces/vpn_engine.dart';
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/models/routing_settings.dart';
+
+import '../../app.dart';
+import '../../core/interfaces/vpn_engine.dart';
+import '../../core/models/vpn_config.dart';
 import '../../core/models/vpn_stats.dart';
-import '../../providers/vpn_provider.dart';
+import '../../providers/app_info_provider.dart';
 import '../../providers/config_provider.dart';
 import '../../providers/ip_info_provider.dart';
-import '../../providers/app_info_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../providers/vpn_provider.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
-import '../../app.dart';
 import '../widgets/live_sparkline.dart';
-import '../widgets/reconnect_banner.dart';
+import '../widgets/pressable.dart';
 import '../widgets/server_picker_sheet.dart';
 import 'logs_screen.dart';
 
@@ -23,392 +24,425 @@ class HomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Keep the mascot and controls out of the once-per-second stats rebuild.
     ref.watch(
       vpnProvider.select(
         (v) => (v.connectionState, v.error, v.appliedMode, v.appliedSource),
       ),
     );
-    final vpnState = ref.read(vpnProvider);
-    final effectiveConfig = ref.watch(effectiveConfigProvider);
-    final version = ref
-        .watch(appVersionProvider)
-        .maybeWhen(data: (v) => v, orElse: () => 'v?');
+    final vpn = ref.read(vpnProvider);
+    final config = ref.watch(effectiveConfigProvider);
+    final hasServers = ref.watch(
+      configProvider.select((s) => s.value?.configs.isNotEmpty ?? false),
+    );
     final t = Theme.of(context).extension<TeapodTokens>()!;
-    final canToggle = effectiveConfig != null;
-    final pingMs = effectiveConfig?.hasFreshProbe(DateTime.now()) == true
-        ? effectiveConfig?.latencyMs
-        : null;
+    void chooseServer() {
+      if (hasServers) {
+        showServerPicker(context, ref);
+      } else {
+        ref.read(tabIndexProvider.notifier).set(1);
+      }
+    }
 
-    final isConn = vpnState.isConnected;
-    final isBusy = vpnState.isBusy;
-    final stateCode = isConn ? '01' : (isBusy ? '02' : '00');
-
-    final protoLabel = effectiveConfig != null
-        ? _protoLabel(effectiveConfig.protocol)
-        : '—';
-    final serverHint = effectiveConfig != null
-        ? '${effectiveConfig.address}:${effectiveConfig.port}'
-        : '—';
-
-    final isManaged = effectiveConfig?.rawXrayConfig != null;
-    final routingDirection = ref.watch(
-      settingsProvider.select(
-        (s) => s.maybeWhen(
-          data: (d) => d.routing.direction,
-          orElse: () => RoutingDirection.global,
-        ),
-      ),
+    final hero = _HeroPanel(
+      t: t,
+      vpn: vpn,
+      config: config,
+      hasServers: hasServers,
+      onChoose: chooseServer,
+    );
+    final metrics = _Metrics(
+      t: t,
+      config: config,
+      hasServers: hasServers,
+      onChoose: chooseServer,
+      connected: vpn.isConnected,
+      proxyOnly: vpn.isConnected && vpn.appliedMode == 'proxyOnly',
     );
 
     return Scaffold(
       body: SafeArea(
-        child: SingleChildScrollView(
-          child: Column(
-            children: [
-              _HeaderStrip(t: t, stateCode: stateCode, version: version),
-              const ReconnectBanner(),
-              _HeroPanel(
-                t: t,
-                vpnState: vpnState,
-                protoLabel: protoLabel,
-                pingMs: pingMs,
-                canToggle: canToggle,
-                onToggle: () => ref.read(vpnProvider.notifier).toggle(),
-                // Без конфигов кнопка ведёт на вкладку «Конфиги»
-                onDisabledTap: () => ref.read(tabIndexProvider.notifier).set(1),
-              ),
-              if (vpnState.appliedMode == 'proxyOnly' && isConn)
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    'Статистика TUN недоступна в режиме SOCKS-прокси',
-                    textAlign: TextAlign.center,
-                    style: AppTheme.mono(size: 10, color: t.textMuted),
-                  ),
-                ),
-              Consumer(
-                builder: (context, ref, child) {
-                  final stats = ref.watch(vpnProvider.select((v) => v.stats));
-                  return _MetricsGrid(
-                    t: t,
-                    stats: stats,
-                    serverName: effectiveConfig?.name ?? '—',
-                    serverHint: effectiveConfig != null
-                        ? '$protoLabel · $serverHint'
-                        : 'нет конфигурации',
-                    isConnected: isConn && vpnState.appliedMode != 'proxyOnly',
-                    // SOCKS-only has no TUN counters: show "—", not zeros.
-                    statsAvailable:
-                        !(isConn && vpnState.appliedMode == 'proxyOnly'),
-                    pingMs: pingMs,
-                    history: stats.speedHistory,
-                    onServerTap: () => showServerPicker(context, ref),
+        child: Column(
+          children: [
+            _HeaderStrip(t: t),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, box) {
+                  // The tab bar and Android system insets have already been
+                  // subtracted. A short window needs two panes, not a scroll view.
+                  if (box.maxWidth >= 480 && box.maxHeight < 420) {
+                    return Row(
+                      children: [
+                        Expanded(flex: 4, child: hero),
+                        VerticalDivider(width: 1, color: t.line),
+                        Expanded(flex: 5, child: metrics),
+                      ],
+                    );
+                  }
+                  // An inactive tab may be compressed by the keyboard.
+                  if (box.maxHeight < 160) return hero;
+                  final metricsHeight = (box.maxHeight * .45).clamp(
+                    math.min(160.0, box.maxHeight * .60),
+                    310.0,
+                  );
+                  return Column(
+                    children: [
+                      Expanded(child: hero),
+                      SizedBox(height: metricsHeight, child: metrics),
+                    ],
                   );
                 },
               ),
-              if (isManaged) _ManagedWarning(t: t, direction: routingDirection),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-// ── Header strip ──────────────────────────────────────────────────
-
-class _HeaderStrip extends StatelessWidget {
+class _HeaderStrip extends ConsumerWidget {
   final TeapodTokens t;
-  final String stateCode;
-  final String version;
-  const _HeaderStrip({
-    required this.t,
-    required this.stateCode,
-    required this.version,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 6, 20, 6),
-      width: double.infinity,
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: t.line, width: 1)),
-      ),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        spacing: 12,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          Text(
-            'teapod.stream // $version',
-            style: AppTheme.mono(
-              size: 10,
-              color: t.textMuted,
-              letterSpacing: 1,
-            ),
-          ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'sys.state [$stateCode]',
-                style: AppTheme.mono(
-                  size: 10,
-                  color: t.textMuted,
-                  letterSpacing: 1,
-                ),
-              ),
-              const SizedBox(width: 12),
-              IconButton(
-                tooltip: 'Журнал подключения',
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const LogsScreen(breadcrumbParent: 'home'),
-                  ),
-                ),
-                icon: Icon(
-                  Icons.receipt_long_outlined,
-                  size: 20,
-                  color: t.textDim,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Hero panel ────────────────────────────────────────────────────
-
-class _HeroPanel extends StatelessWidget {
-  final TeapodTokens t;
-  final VpnState2 vpnState;
-  final String protoLabel;
-  final int? pingMs;
-  final bool canToggle;
-  final VoidCallback onToggle;
-  final VoidCallback onDisabledTap;
-
-  const _HeroPanel({
-    required this.t,
-    required this.vpnState,
-    required this.protoLabel,
-    required this.pingMs,
-    required this.canToggle,
-    required this.onToggle,
-    required this.onDisabledTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isConn = vpnState.isConnected;
-    final isBusy = vpnState.isBusy;
-
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: t.line, width: 1)),
-      ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          _CornerTicks(t: t),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-            child: Column(
-              children: [
-                Text(
-                  '${vpnState.appliedMode == 'proxyOnly'
-                      ? 'SOCKS-ПРОКСИ'
-                      : vpnState.appliedMode == 'onlySelected'
-                      ? 'VPN · ONLY'
-                      : vpnState.appliedMode == 'allExcept'
-                      ? 'VPN · EXCEPT'
-                      : vpnState.appliedMode == 'all'
-                      ? 'VPN · ВСЕ ПРИЛОЖЕНИЯ'
-                      : 'ПОДКЛЮЧЕНИЕ'} · $protoLabel',
-                  style: AppTheme.mono(
-                    size: 10,
-                    color: t.textMuted,
-                    letterSpacing: 1.5,
-                  ),
-                ),
-                if (vpnState.appliedSource == 'managed' && isConn)
-                  Text(
-                    'УПРАВЛЯЕМАЯ КОНФИГУРАЦИЯ',
-                    style: AppTheme.mono(size: 9, color: t.textDim),
-                  ),
-                if (isConn && vpnState.error != null)
-                  Text(
-                    vpnState.error!,
-                    textAlign: TextAlign.center,
-                    style: AppTheme.mono(size: 10, color: t.danger),
-                  ),
-                const SizedBox(height: 20),
-                _PowerCore(
-                  t: t,
-                  isConnected: isConn,
-                  isBusy: isBusy,
-                  isBlocked: vpnState.isBlocked,
-                  enabled: canToggle,
-                  onTap: canToggle ? onToggle : onDisabledTap,
-                ),
-                const SizedBox(height: 16),
-                _StateInfo(t: t, vpnState: vpnState, pingMs: pingMs),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── State info ────────────────────────────────────────────────────
-
-class _StateInfo extends ConsumerWidget {
-  final TeapodTokens t;
-  final VpnState2 vpnState;
-  final int? pingMs;
-
-  const _StateInfo({required this.t, required this.vpnState, this.pingMs});
+  const _HeaderStrip({required this.t});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isConn = vpnState.isConnected;
-    final isConnecting = vpnState.isConnecting;
-    final isDisconnecting = vpnState.isDisconnecting;
-    final isBlocked = vpnState.isBlocked;
-    final ipAsync = ref.watch(ipInfoProvider);
-    final hasConfig = ref.watch(effectiveConfigProvider) != null;
+    final version = ref.watch(appVersionProvider).value ?? 'v?';
+    final pending = ref.watch(pendingReconnectProvider);
+    return Container(
+      height: 52,
+      padding: const EdgeInsets.only(left: 16, right: 4),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: t.line)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final room =
+                    box.maxWidth / MediaQuery.textScalerOf(context).scale(12);
+                return Row(
+                  children: [
+                    if (room > (version.length + 20) * .61)
+                      Text(
+                        'teapod.stream // ',
+                        style: AppTheme.mono(size: 12, color: t.textMuted),
+                      ),
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          version,
+                          style: AppTheme.mono(size: 12, color: t.text),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+          if (pending)
+            IconButton(
+              tooltip: 'Переподключить и применить настройки',
+              icon: Icon(Icons.sync, color: t.accentText),
+              style: IconButton.styleFrom(backgroundColor: t.accentFade),
+              onPressed: () =>
+                  ref.read(vpnProvider.notifier).reconnectWithNewConfig(),
+            ),
+          IconButton(
+            tooltip: 'Журнал подключения',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const LogsScreen(breadcrumbParent: 'home'),
+              ),
+            ),
+            icon: Icon(Icons.receipt_long_outlined, size: 22, color: t.text),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
-    final hasError =
-        vpnState.error != null && !isConn && !vpnState.isBusy && !isBlocked;
-    final stateWord = hasError
-        ? 'ОШИБКА'
-        : isBlocked
-        ? 'BLOCKED'
-        : isConn
-        ? 'ONLINE'
-        : (vpnState.connectionState == VpnState.awaitingPermission
-              ? 'РАЗРЕШЕНИЕ'
-              : vpnState.connectionState == VpnState.recovering
-              ? 'ВОССТАНОВЛЕНИЕ'
-              : isConnecting
-              ? 'HANDSHAKE'
-              : (isDisconnecting ? 'SHUTDOWN' : 'OFFLINE'));
-    final stateColor = isBlocked || hasError
-        ? t.danger
-        : (isConn ? t.accentText : t.textDim);
+void _showDetails(BuildContext context, String title, String detail) {
+  showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      scrollable: true,
+      title: Text(title),
+      content: SelectableText(detail),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Закрыть'),
+        ),
+      ],
+    ),
+  );
+}
 
-    String subtitle;
-    if (hasError) {
-      subtitle = vpnState.error!;
-    } else if (isBlocked) {
-      subtitle = vpnState.connectionState == VpnState.stopBlocked
-          ? 'Остановка ядра не завершена. Новый запуск заблокирован.'
-          : 'kill switch · трафик заблокирован';
-    } else if (isConn) {
-      final ipStr =
-          ipAsync.maybeWhen(data: (d) => d?.ip, orElse: () => null) ?? '—';
-      final cc =
-          ipAsync.maybeWhen(
-            data: (d) => d?.countryCode.toLowerCase(),
-            orElse: () => null,
-          ) ??
-          '—';
-      subtitle = ipAsync.hasError
-          ? 'VPN работает · внешний IP недоступен'
-          : pingMs != null
-          ? 'TCP ${pingMs}ms · $cc · $ipStr'
-          : '$cc · $ipStr';
-    } else if (isConnecting) {
-      subtitle = vpnState.connectionState == VpnState.awaitingPermission
-          ? 'ожидание разрешения Android…'
-          : 'установка соединения…';
-    } else if (isDisconnecting) {
-      subtitle = 'завершение сеанса…';
-    } else if (!hasConfig) {
-      subtitle = 'нет конфигурации — добавьте';
-    } else {
-      subtitle = 'нажмите для подключения';
-    }
+class _HeroPanel extends ConsumerWidget {
+  final TeapodTokens t;
+  final VpnState2 vpn;
+  final VpnConfig? config;
+  final bool hasServers;
+  final VoidCallback onChoose;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
+  const _HeroPanel({
+    required this.t,
+    required this.vpn,
+    required this.config,
+    required this.hasServers,
+    required this.onChoose,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hasConfig = config != null;
+    final canToggle = vpn.isConnected || hasConfig;
+    final status = _StateInfo(
+      t: t,
+      vpn: vpn,
+      hasConfig: hasConfig,
+      hasServers: hasServers,
+    );
+    final mode = switch (vpn.appliedMode) {
+      'proxyOnly' => 'SOCKS-ПРОКСИ',
+      'onlySelected' => 'VPN · ВЫБРАННЫЕ ПРИЛОЖЕНИЯ',
+      'allExcept' => 'VPN · С ИСКЛЮЧЕНИЯМИ',
+      'all' => 'VPN · ВСЕ ПРИЛОЖЕНИЯ',
+      _ => 'VPN',
+    };
+    final power = _PowerCore(
+      t: t,
+      isConnected: vpn.isConnected,
+      isBusy: vpn.isBusy,
+      isBlocked: vpn.isBlocked,
+      enabled: canToggle,
+      hasServers: hasServers,
+      onTap: canToggle
+          ? () => ref.read(vpnProvider.notifier).toggle()
+          : onChoose,
+    );
+    return Stack(
+      alignment: Alignment.center,
       children: [
-        Text(
-          stateWord,
-          style: AppTheme.sans(
-            size: 28,
-            weight: FontWeight.w500,
-            color: stateColor,
-            letterSpacing: -1,
-            height: 1,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          subtitle,
-          textAlign: TextAlign.center,
-          style: AppTheme.mono(size: 11, color: t.textDim, letterSpacing: 0.5),
-        ),
-        if (isBlocked) ...[
-          const SizedBox(height: 10),
-          Pressable(
-            onTap: () => ref.read(vpnProvider.notifier).disconnect(),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-              decoration: BoxDecoration(border: Border.all(color: t.danger)),
-              child: Text(
-                'ОТКЛЮЧИТЬ',
-                style: AppTheme.mono(
-                  size: 9,
-                  color: t.danger,
-                  letterSpacing: 1.5,
-                ),
-              ),
-            ),
-          ),
-        ],
-        // The power button is disabled while busy; without this a native
-        // reconnect cycle (up to 30 s waiting for the network, then retries)
-        // could not be stopped from the app.
-        if (isConnecting) ...[
-          const SizedBox(height: 10),
-          Semantics(
-            button: true,
-            label: 'отменить подключение',
-            excludeSemantics: true,
-            onTap: () => ref.read(vpnProvider.notifier).disconnect(),
-            child: Pressable(
-              onTap: () => ref.read(vpnProvider.notifier).disconnect(),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 7,
-                ),
-                decoration: BoxDecoration(border: Border.all(color: t.line)),
-                child: Text(
-                  'ОТМЕНА',
-                  style: AppTheme.mono(
-                    size: 9,
-                    color: t.textDim,
-                    letterSpacing: 1.5,
+        _CornerTicks(t: t),
+        Positioned.fill(
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final h = box.maxHeight;
+              final line = MediaQuery.textScalerOf(context).scale(12);
+              final horizontal = h < 150 + line * 5;
+              if (horizontal) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      SizedBox.square(
+                        dimension: math.min(h * .84, box.maxWidth * .27),
+                        child: power,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: status),
+                    ],
                   ),
+                );
+              }
+              final gap = (h * .04).clamp(6.0, 22.0);
+              return Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: gap),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    _FitLine(
+                      vpn.appliedSource == 'managed' && vpn.isConnected
+                          ? '$mode · ПОДПИСКА'
+                          : mode,
+                      style: AppTheme.mono(
+                        size: 12,
+                        color: t.textMuted,
+                        letterSpacing: 1.0,
+                      ),
+                    ),
+                    SizedBox(height: gap),
+                    Flexible(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxHeight: 288,
+                          maxWidth: 288,
+                        ),
+                        child: AspectRatio(aspectRatio: 1, child: power),
+                      ),
+                    ),
+                    SizedBox(height: gap),
+                    status,
+                  ],
                 ),
-              ),
-            ),
+              );
+            },
           ),
-        ],
+        ),
       ],
     );
   }
+}
+
+class _StateInfo extends ConsumerWidget {
+  final TeapodTokens t;
+  final VpnState2 vpn;
+  final bool hasConfig;
+  final bool hasServers;
+  const _StateInfo({
+    required this.t,
+    required this.vpn,
+    required this.hasConfig,
+    required this.hasServers,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final failed =
+        !vpn.isConnected &&
+        !vpn.isBusy &&
+        !vpn.isBlocked &&
+        (vpn.error != null || vpn.connectionState == VpnState.error);
+    final title = failed
+        ? 'ОШИБКА'
+        : switch (vpn.connectionState) {
+            VpnState.awaitingPermission => 'РАЗРЕШЕНИЕ',
+            VpnState.recovering => 'ВОССТАНОВЛЕНИЕ',
+            VpnState.connecting => 'ПОДКЛЮЧЕНИЕ',
+            VpnState.disconnecting => 'ОТКЛЮЧЕНИЕ',
+            VpnState.blocked || VpnState.stopBlocked => 'БЛОКИРОВКА',
+            VpnState.connected => 'ONLINE',
+            _ => 'OFFLINE',
+          };
+    final color = vpn.isBlocked || failed
+        ? t.danger
+        : vpn.isConnected
+        ? t.accentText
+        : t.textDim;
+    String caption;
+    VoidCallback? action;
+    String? actionLabel;
+    IconData? icon;
+    if (vpn.isBlocked || vpn.isConnecting) {
+      caption = switch (vpn.connectionState) {
+        VpnState.stopBlocked => 'Повторить остановку',
+        VpnState.blocked => 'Трафик заблокирован · отключить',
+        VpnState.awaitingPermission => 'Запрос Android · отменить',
+        _ => 'Отменить подключение',
+      };
+      actionLabel = vpn.isConnecting ? 'отменить подключение' : 'отключить';
+      action = () => ref.read(vpnProvider.notifier).disconnect();
+      icon = Icons.close;
+    } else if (failed || vpn.isConnected && vpn.error != null) {
+      caption = vpn.error ?? 'Ошибка подключения';
+      action = () => _showDetails(context, title, caption);
+      icon = Icons.info_outline;
+    } else if (vpn.isConnected) {
+      final enabled = ref.watch(
+        settingsProvider.select((s) => s.value?.ipLookupEnabled ?? false),
+      );
+      final ip = enabled ? ref.watch(ipInfoProvider) : null;
+      if (ip == null) {
+        caption = 'Нажмите, чтобы отключить';
+      } else if (ip.isLoading) {
+        caption = 'Определяем IP…';
+      } else if (ip.hasError || ip.value == null) {
+        // A failed metadata request says nothing about the VPN session.
+        caption = 'Проверить IP';
+        action = () => ref.invalidate(ipInfoProvider);
+        icon = Icons.refresh;
+      } else {
+        final data = ip.requireValue!;
+        caption = '${data.countryCode.toUpperCase()} · ${data.ip}';
+        action = () => _showDetails(context, 'Внешний IP', caption);
+      }
+    } else if (vpn.isDisconnecting) {
+      caption = 'Завершение сеанса…';
+    } else if (!hasConfig) {
+      caption = hasServers ? 'Выберите сервер' : 'Добавьте конфигурацию';
+    } else {
+      caption = 'Нажмите для подключения';
+    }
+
+    return LayoutBuilder(
+      builder: (context, box) {
+        final short = box.maxHeight < 120;
+        final titleLine = _FitLine(
+          title,
+          style: AppTheme.sans(
+            size: short ? 21 : 28,
+            weight: FontWeight.w500,
+            height: 1,
+            color: color,
+            letterSpacing: -.6,
+          ),
+        );
+        final text = Text(
+          caption,
+          textAlign: TextAlign.center,
+          maxLines: short ? 1 : 2,
+          overflow: TextOverflow.ellipsis,
+          style: AppTheme.mono(
+            size: 12,
+            height: 1.2,
+            color: icon == null ? t.textDim : t.accentText,
+          ),
+        );
+        final detail = Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 18, color: t.accentText),
+              const SizedBox(width: 6),
+            ],
+            Flexible(child: text),
+          ],
+        );
+        final content = Column(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (short) Flexible(child: titleLine) else titleLine,
+            SizedBox(height: short ? 3 : 6),
+            if (short) Flexible(child: detail) else detail,
+          ],
+        );
+        if (action == null) return content;
+        return Semantics(
+          label: actionLabel ?? caption,
+          button: true,
+          onTap: action,
+          excludeSemantics: true,
+          child: Pressable(
+            onTap: action,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: content,
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _FitLine extends StatelessWidget {
+  final String text;
+  final TextStyle style;
+  const _FitLine(this.text, {required this.style});
+
+  @override
+  Widget build(BuildContext context) => FittedBox(
+    fit: BoxFit.scaleDown,
+    child: Text(text, maxLines: 1, style: style),
+  );
 }
 
 // ── Power core ────────────────────────────────────────────────────
@@ -419,6 +453,7 @@ class _PowerCore extends StatefulWidget {
   final bool isBusy;
   final bool isBlocked;
   final bool enabled;
+  final bool hasServers;
   final VoidCallback onTap;
 
   const _PowerCore({
@@ -427,6 +462,7 @@ class _PowerCore extends StatefulWidget {
     required this.isBusy,
     required this.isBlocked,
     required this.enabled,
+    required this.hasServers,
     required this.onTap,
   });
 
@@ -468,22 +504,25 @@ class _PowerCoreState extends State<_PowerCore>
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) => _buildCore(box.biggest.shortestSide),
+  );
+
+  Widget _buildCore(double outerSize) {
     final t = widget.t;
     final conn = widget.isConnected;
     final busy = widget.isBusy;
     final blocked = widget.isBlocked;
     final actionLabel = !widget.enabled
-        ? 'добавить конфигурацию'
+        ? (widget.hasServers ? 'выбрать сервер' : 'добавить конфигурацию')
         : blocked
         ? 'переподключить'
         : conn
         ? 'отключить'
         : (busy ? 'ожидание' : 'подключить');
 
-    const coreSize = 220.0;
-    const outerSize = coreSize + 32.0;
-    const innerSize = coreSize - 44.0;
+    final coreSize = outerSize * .875;
+    final innerSize = outerSize * .72;
 
     return Semantics(
       label: actionLabel,
@@ -513,8 +552,8 @@ class _PowerCoreState extends State<_PowerCore>
               // Spinning arc when connecting/disconnecting
               if (busy)
                 SizedBox(
-                  width: coreSize + 10,
-                  height: coreSize + 10,
+                  width: outerSize * .92,
+                  height: outerSize * .92,
                   child: RotationTransition(
                     turns: _spin,
                     child: CustomPaint(painter: _SpinArcPainter(t.accent)),
@@ -552,7 +591,7 @@ class _PowerCoreState extends State<_PowerCore>
                   border: Border.all(color: conn ? t.accent : t.line, width: 1),
                 ),
                 child: Padding(
-                  padding: const EdgeInsets.all(10),
+                  padding: EdgeInsets.all(outerSize * .04),
                   child: ClipOval(
                     child: Stack(
                       fit: StackFit.expand,
@@ -721,433 +760,309 @@ class _TickPainter extends CustomPainter {
   bool shouldRepaint(_TickPainter old) => old.color != color;
 }
 
-// ── Metrics grid ──────────────────────────────────────────────────
-
-class _MetricsGrid extends StatelessWidget {
+class _Metrics extends StatelessWidget {
   final TeapodTokens t;
-  final VpnStats stats;
-  final String serverName;
-  final String serverHint;
-  final bool isConnected;
-  final bool statsAvailable;
-  final int? pingMs;
-  final List<SpeedPoint> history;
-  final VoidCallback onServerTap;
+  final VpnConfig? config;
+  final bool hasServers;
+  final bool connected;
+  final bool proxyOnly;
+  final VoidCallback onChoose;
 
-  const _MetricsGrid({
+  const _Metrics({
     required this.t,
-    required this.stats,
-    required this.serverName,
-    required this.serverHint,
-    required this.isConnected,
-    this.statsAvailable = true,
-    required this.pingMs,
-    required this.history,
-    required this.onServerTap,
+    required this.config,
+    required this.hasServers,
+    required this.connected,
+    required this.proxyOnly,
+    required this.onChoose,
   });
-
-  String _bitrateValue(int bps) =>
-      statsAvailable ? VpnStats.formatSpeed(bps).split(' ').first : '—';
-  String? _bitrateUnit(int bps) =>
-      statsAvailable ? VpnStats.formatSpeed(bps).split(' ').last : null;
 
   @override
   Widget build(BuildContext context) {
-    final upSpeed = isConnected ? stats.uploadSpeedBps : 0;
-    final downSpeed = isConnected ? stats.downloadSpeedBps : 0;
-
-    final sparkSamples = history
-        .map((s) => s.downloadSpeed / (1024.0 * 1024.0))
-        .toList();
-    final peakDown = sparkSamples.fold<double>(0, (m, v) => v > m ? v : m);
-
-    final pingStr = pingMs != null ? '$pingMs' : '—';
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: Semantics(
-                  label: 'сменить сервер',
-                  button: true,
-                  child: Pressable(
-                    onTap: onServerTap,
-                    child: _MetricCell(
-                      t: t,
-                      label: 'Сервер',
-                      value: serverName,
-                      hint: serverHint,
-                      borderRight: true,
-                      compactValue: true,
-                      chevron: true,
+    final selected = config;
+    final ping = selected?.hasFreshProbe(DateTime.now()) == true
+        ? selected?.latencyMs
+        : null;
+    final name =
+        selected?.name ??
+        (hasServers ? 'Выбрать сервер' : 'Добавить конфигурацию');
+    final managed = selected?.rawXrayConfig != null;
+    final protocol = switch (selected?.protocol) {
+      VpnProtocol.shadowsocks => 'SS',
+      VpnProtocol.hysteria2 => 'HY2',
+      _ => selected?.protocol.name.toUpperCase(),
+    };
+    return LayoutBuilder(
+      builder: (context, box) {
+        final line = MediaQuery.textScalerOf(context).scale(12);
+        final serverHeight = (box.maxHeight * .28).clamp(48.0, 80.0);
+        final showHint = serverHeight >= 16 + line * 2.8;
+        final label = AppTheme.mono(size: 12, height: 1.15, color: t.textMuted);
+        return Column(
+          children: [
+            Container(
+              height: math.min(serverHeight, box.maxHeight * .5),
+              decoration: BoxDecoration(
+                border: Border.symmetric(horizontal: BorderSide(color: t.line)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      label: hasServers
+                          ? 'сменить сервер'
+                          : 'перейти к конфигурациям',
+                      button: true,
+                      child: Pressable(
+                        onTap: onChoose,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: AppTheme.sans(
+                                          size: 16,
+                                          height: 1.1,
+                                          weight: FontWeight.w600,
+                                          color: t.text,
+                                        ),
+                                      ),
+                                    ),
+                                    if (showHint && selected != null) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        'Выбран · $protocol · ${selected.address}:${selected.port}',
+                                        style: label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.chevron_right,
+                                size: 20,
+                                color: t.textDim,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
-              Expanded(
-                child: _MetricCell(
-                  t: t,
-                  label: 'Пинг',
-                  value: pingStr,
-                  unit: pingMs != null ? 'ms' : null,
-                  alignRight: true,
-                ),
-              ),
-            ],
-          ),
-        ),
-        IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: _MetricCell(
-                  t: t,
-                  label: '↑ Отдача',
-                  value: _bitrateValue(upSpeed),
-                  unit: _bitrateUnit(upSpeed),
-                  borderRight: true,
-                ),
-              ),
-              Expanded(
-                child: _MetricCell(
-                  t: t,
-                  label: '↓ Загрузка',
-                  value: _bitrateValue(downSpeed),
-                  unit: _bitrateUnit(downSpeed),
-                  alignRight: true,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _SparklineRow(
-          t: t,
-          stats: stats,
-          samples: sparkSamples,
-          peakMbps: peakDown,
-          available: statsAvailable,
-        ),
-      ],
-    );
-  }
-}
-
-// ── Managed config warning ────────────────────────────────────────
-
-class _ManagedWarning extends StatelessWidget {
-  final TeapodTokens t;
-  final RoutingDirection direction;
-
-  const _ManagedWarning({required this.t, required this.direction});
-
-  @override
-  Widget build(BuildContext context) {
-    const detail =
-        'Маршруты и DNS применяются локально · TLS fingerprint управляется подпиской';
-    final warning = t.palette == AppPalette.nord
-        ? AppColors.accentOrange
-        : t.warning;
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: t.line, width: 1)),
-      ),
-      child: RichText(
-        text: TextSpan(
-          style: AppTheme.mono(
-            size: 10,
-            color: t.textMuted,
-            letterSpacing: 0.5,
-          ),
-          children: [
-            TextSpan(
-              text: '[managed] ',
-              style: AppTheme.mono(
-                size: 10,
-                color: warning,
-                letterSpacing: 0.5,
+                  if (managed)
+                    IconButton(
+                      tooltip: 'Управляемая конфигурация',
+                      icon: Icon(
+                        Icons.info_outline,
+                        size: 20,
+                        color: t.accentText,
+                      ),
+                      onPressed: () => _showDetails(
+                        context,
+                        'Управляемая конфигурация',
+                        'Маршруты и DNS применяются локально. TLS fingerprint задаёт подписка.',
+                      ),
+                    ),
+                  if (selected != null)
+                    Container(
+                      width: box.maxWidth * .27,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      decoration: BoxDecoration(
+                        border: Border(left: BorderSide(color: t.line)),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (showHint) ...[
+                            _FitLine('TCP-ПИНГ', style: label),
+                            const SizedBox(height: 3),
+                          ],
+                          Flexible(
+                            child: _FitLine(
+                              ping == null ? '—' : '$ping мс',
+                              style: AppTheme.mono(size: 15, color: t.text),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
             ),
-            TextSpan(text: detail),
+            Expanded(
+              child: _Traffic(t: t, connected: connected, proxyOnly: proxyOnly),
+            ),
           ],
-        ),
-      ),
+        );
+      },
     );
   }
 }
 
-class _MetricCell extends StatelessWidget {
+class _Traffic extends ConsumerWidget {
   final TeapodTokens t;
-  final String label;
-  final String value;
-  final String? unit;
-  final String? hint;
-  final bool borderRight;
-  final bool alignRight;
-
-  /// Компактный текст значения (для имени сервера вместо цифр).
-  final bool compactValue;
-  final bool chevron;
-
-  const _MetricCell({
+  final bool connected;
+  final bool proxyOnly;
+  const _Traffic({
     required this.t,
-    required this.label,
-    required this.value,
-    this.unit,
-    this.hint,
-    this.borderRight = false,
-    this.alignRight = false,
-    this.compactValue = false,
-    this.chevron = false,
+    required this.connected,
+    required this.proxyOnly,
   });
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-      clipBehavior: Clip.hardEdge,
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(color: t.line, width: 1),
-          right: borderRight
-              ? BorderSide(color: t.line, width: 1)
-              : BorderSide.none,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: alignRight
-            ? CrossAxisAlignment.end
-            : CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            label.toUpperCase(),
-            style: AppTheme.mono(
-              size: 10,
-              color: t.textMuted,
-              letterSpacing: 1,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Row(
-            mainAxisAlignment: alignRight
-                ? MainAxisAlignment.end
-                : MainAxisAlignment.start,
-            crossAxisAlignment: compactValue
-                ? CrossAxisAlignment.center
-                : CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: [
-              Flexible(
-                child: Text(
-                  value,
-                  overflow: TextOverflow.ellipsis,
-                  style: compactValue
-                      ? AppTheme.sans(
-                          size: 15,
-                          weight: FontWeight.w500,
-                          color: t.text,
-                          letterSpacing: -0.3,
-                        )
-                      : AppTheme.mono(
-                          size: 20,
-                          weight: FontWeight.w500,
-                          color: t.text,
-                          letterSpacing: -0.5,
-                        ),
-                ),
-              ),
-              if (unit != null) ...[
-                const SizedBox(width: 4),
-                Text(unit!, style: AppTheme.mono(size: 9, color: t.textDim)),
-              ],
-              if (chevron) ...[
-                const SizedBox(width: 6),
-                Text('›', style: AppTheme.mono(size: 14, color: t.textDim)),
-              ],
-            ],
-          ),
-          if (hint != null) ...[
-            const SizedBox(height: 2),
-            Text(
-              hint!,
-              maxLines: 1,
-              style: AppTheme.mono(size: 9, color: t.textMuted),
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
+  Widget build(BuildContext context, WidgetRef ref) {
+    final stats = ref.watch(vpnStatsProvider);
+    final samples = proxyOnly
+        ? const <double>[]
+        : stats.speedHistory
+              .map((s) => s.downloadSpeed / (1024 * 1024))
+              .toList();
+    final peak = samples.fold<double>(0, math.max);
+    final peakStr = proxyOnly
+        ? '—'
+        : VpnStats.formatSpeed((peak * 1024 * 1024).round());
+    final upTotal = proxyOnly ? '—' : VpnStats.formatBytes(stats.uploadBytes);
+    final downTotal = proxyOnly
+        ? '—'
+        : VpnStats.formatBytes(stats.downloadBytes);
+    final duration = proxyOnly
+        ? '—'
+        : VpnStats.formatDuration(stats.connectedDuration);
+    final label = AppTheme.mono(size: 12, color: t.textMuted, height: 1.15);
+    return LayoutBuilder(
+      builder: (context, box) {
+        final h = box.maxHeight;
+        final line = MediaQuery.textScalerOf(context).scale(12);
+        final full = h >= line * 6 + 44;
+        final totals = h >= line * 3 + 44;
+        final pad = full ? 14.0 : 10.0;
 
-// ── Sparkline row ─────────────────────────────────────────────────
-
-class _SparklineRow extends StatelessWidget {
-  final TeapodTokens t;
-  final VpnStats stats;
-  final List<double> samples;
-  final double peakMbps;
-  final bool available;
-
-  const _SparklineRow({
-    required this.t,
-    required this.stats,
-    required this.samples,
-    required this.peakMbps,
-    this.available = true,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final upTotal = available ? VpnStats.formatBytes(stats.uploadBytes) : '—';
-    final downTotal = available
-        ? VpnStats.formatBytes(stats.downloadBytes)
-        : '—';
-    final duration = available
-        ? VpnStats.formatDuration(stats.connectedDuration)
-        : '—';
-    final peakStr = available
-        ? VpnStats.formatSpeed((peakMbps * 1024 * 1024).round())
-        : '—';
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: t.line, width: 1)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            spacing: 16,
-            runSpacing: 4,
-            children: [
-              Text(
-                'ТРАФИК — LIVE',
-                style: AppTheme.mono(
-                  size: 10,
-                  color: t.textMuted,
-                  letterSpacing: 1,
-                ),
-              ),
-              Text(
-                'пик $peakStr',
-                style: AppTheme.mono(size: 10, color: t.textDim),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          LiveSparkline(
-            samples: samples.isEmpty ? List.filled(80, 0.0) : samples,
-            color: t.accent,
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 16,
-            runSpacing: 4,
-            children: [
-              Text(
-                '↑ $upTotal',
-                style: AppTheme.mono(
-                  size: 10,
-                  color: t.textMuted,
-                  letterSpacing: 1,
-                ),
-              ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
+        Widget rate(bool upload) {
+          final speed = connected
+              ? (upload ? stats.uploadSpeedBps : stats.downloadSpeedBps)
+              : 0;
+          final value = proxyOnly ? '—' : VpnStats.formatSpeed(speed);
+          final arrow = upload ? '↑' : '↓';
+          return Expanded(
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: pad),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: upload
+                    ? CrossAxisAlignment.start
+                    : CrossAxisAlignment.end,
                 children: [
-                  _ClockIcon(color: t.textMuted, size: 10),
-                  const SizedBox(width: 5),
-                  Text(
-                    duration,
-                    style: AppTheme.mono(
-                      size: 10,
-                      color: t.textMuted,
-                      letterSpacing: 1,
+                  if (full) ...[
+                    _FitLine(upload ? '↑ ОТДАЧА' : '↓ ЗАГРУЗКА', style: label),
+                    const SizedBox(height: 3),
+                  ],
+                  Flexible(
+                    child: _FitLine(
+                      full ? value : '$arrow $value',
+                      style: AppTheme.mono(
+                        size: full ? 19 : 15,
+                        height: 1.15,
+                        weight: FontWeight.w500,
+                        color: t.text,
+                      ),
                     ),
                   ),
                 ],
               ),
-              Text(
-                '↓ $downTotal',
-                style: AppTheme.mono(
-                  size: 10,
-                  color: t.textMuted,
-                  letterSpacing: 1,
+            ),
+          );
+        }
+
+        return Column(
+          children: [
+            if (h >= 68)
+              SizedBox(
+                height: full ? h * .36 : math.min(46.0, h * .36),
+                child: Row(
+                  children: [
+                    rate(true),
+                    VerticalDivider(width: 1, color: t.line),
+                    rate(false),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ],
-      ),
+            Expanded(
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: pad,
+                  vertical: full ? 8 : 3,
+                ),
+                decoration: BoxDecoration(
+                  border: Border(top: BorderSide(color: t.line)),
+                ),
+                child: Column(
+                  children: [
+                    if (full || proxyOnly && h >= 80)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(
+                            child: _FitLine(
+                              proxyOnly
+                                  ? 'SOCKS · без статистики TUN'
+                                  : 'ЗАГРУЗКА',
+                              style: label,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: _FitLine('пик $peakStr', style: label),
+                          ),
+                        ],
+                      ),
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: full ? 6 : 2),
+                        child: Semantics(
+                          label: proxyOnly
+                              ? 'Статистика TUN недоступна в режиме SOCKS-прокси'
+                              : 'График загрузки, пик $peakStr',
+                          child: LiveSparkline(
+                            samples: samples.isEmpty ? const [0, 0] : samples,
+                            color: connected && !proxyOnly
+                                ? t.accent
+                                : t.textMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (totals)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(child: _FitLine('↑ $upTotal', style: label)),
+                          const SizedBox(width: 4),
+                          Flexible(child: _FitLine(duration, style: label)),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: _FitLine('↓ $downTotal', style: label),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     );
-  }
-}
-
-// ── Clock icon ────────────────────────────────────────────────────
-
-class _ClockIcon extends StatelessWidget {
-  final Color color;
-  final double size;
-  const _ClockIcon({required this.color, required this.size});
-
-  @override
-  Widget build(BuildContext context) =>
-      CustomPaint(size: Size(size, size), painter: _ClockPainter(color));
-}
-
-class _ClockPainter extends CustomPainter {
-  final Color color;
-  const _ClockPainter(this.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = color
-      ..strokeWidth = 1
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
-    final c = Offset(size.width / 2, size.height / 2);
-    final r = size.width / 2 - 0.5;
-    canvas.drawCircle(c, r, p);
-    canvas.drawLine(c, c + Offset(-r * 0.35, -r * 0.5), p);
-    canvas.drawLine(c, c + Offset(0, -r * 0.65), p);
-  }
-
-  @override
-  bool shouldRepaint(_ClockPainter old) => old.color != color;
-}
-
-// ── Helpers ───────────────────────────────────────────────────────
-
-String _protoLabel(dynamic proto) {
-  final s = proto.toString().split('.').last.toLowerCase();
-  switch (s) {
-    case 'vless':
-      return 'VLESS';
-    case 'vmess':
-      return 'VMESS';
-    case 'trojan':
-      return 'TROJAN';
-    case 'shadowsocks':
-      return 'SS';
-    case 'hysteria2':
-      return 'HY2';
-    default:
-      return s.toUpperCase();
   }
 }

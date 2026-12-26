@@ -14,7 +14,6 @@ import '../core/models/connection_fingerprint.dart';
 import '../core/models/vpn_log_entry.dart';
 import '../core/services/log_service.dart';
 import '../core/services/settings_service.dart';
-import 'ip_info_provider.dart';
 import '../protocols/xray/xray_engine.dart';
 import 'settings_provider.dart';
 import 'config_provider.dart';
@@ -211,13 +210,9 @@ class VpnNotifier extends Notifier<VpnState2> {
       if (!ref.mounted || vpnState.sessionId < _sessionId) return;
       _sessionId = vpnState.sessionId;
       if (vpnState.state == VpnState.connected && vpnState.socksPort > 0) {
-        if (vpnState.connectedAtMs > 0) {
-          _connectedAt = DateTime.fromMillisecondsSinceEpoch(
-            vpnState.connectedAtMs,
-          );
-        }
         state = VpnState2(
           connectionState: VpnState.connected,
+          stats: _statsForConnection(vpnState.connectedAtMs),
           appliedMode: vpnState.mode,
           appliedSource: vpnState.plan['source'] as String? ?? 'unknown',
           appliedRevision: vpnState.plan['revision'] as int? ?? 0,
@@ -226,15 +221,27 @@ class VpnNotifier extends Notifier<VpnState2> {
           activeSocksUser: vpnState.socksUser,
           activeSocksPassword: vpnState.socksPassword,
         );
-        // ipInfoProvider is AsyncNotifier, needs refresh to rebuild
-        // ignore: unused_result
-        ref.refresh(ipInfoProvider);
         // Also fetch initial stats
         _loadStatsSnapshot();
       }
     });
 
     return const VpnState2();
+  }
+
+  // Android can restart the counters without changing sessionId. A replay
+  // of the same connection, however, must keep the points already received.
+  VpnStats _statsForConnection(int connectedAtMs) {
+    if (connectedAtMs <= 0) {
+      _connectedAt ??= DateTime.now();
+      return state.stats;
+    }
+    if (_connectedAt?.millisecondsSinceEpoch == connectedAtMs) {
+      return state.stats;
+    }
+    _connectedAt = DateTime.fromMillisecondsSinceEpoch(connectedAtMs);
+    _statsGeneration++; // Discard an outstanding snapshot of the old tunnel.
+    return const VpnStats();
   }
 
   void _loadStatsSnapshot() {
@@ -305,12 +312,8 @@ class VpnNotifier extends Notifier<VpnState2> {
             final pass = event['socksPassword'] as String? ?? '';
             final connectedAtMs =
                 (event['connectedAtMs'] as num?)?.toInt() ?? 0;
-            if (connectedAtMs > 0) {
-              _connectedAt ??= DateTime.fromMillisecondsSinceEpoch(
-                connectedAtMs,
-              );
-            }
             state = state.copyWith(
+              stats: _statsForConnection(connectedAtMs),
               appliedMode: event['mode'] as String?,
               appliedSource: plan['source'] as String? ?? 'unknown',
               appliedRevision: plan['revision'] as int? ?? 0,
@@ -459,6 +462,14 @@ class VpnNotifier extends Notifier<VpnState2> {
             ? null
             : state.error ??
                   (nativeState == VpnState.error ? 'Ошибка подключения' : null),
+      );
+    } else if (nativeState == VpnState.recovering) {
+      _statsGeneration++;
+      _connectedAt = null;
+      state = state.copyWith(
+        connectionState: nativeState,
+        stats: const VpnStats(),
+        error: null,
       );
     } else {
       // A new phase starts without the previous phase's error.
@@ -722,12 +733,8 @@ class VpnNotifier extends Notifier<VpnState2> {
 
   /// Takes over a session the service already runs, with its real credentials.
   void _adoptConnected(NativeVpnState native) {
-    if (native.connectedAtMs > 0) {
-      _connectedAt ??= DateTime.fromMillisecondsSinceEpoch(
-        native.connectedAtMs,
-      );
-    }
     state = state.copyWith(
+      stats: _statsForConnection(native.connectedAtMs),
       appliedMode: native.mode,
       appliedSource: native.plan['source'] as String? ?? 'unknown',
       appliedRevision: native.plan['revision'] as int? ?? 0,
@@ -947,11 +954,13 @@ final vpnStatsProvider = Provider<VpnStats>((ref) {
 /// true — настройки соединения изменены после подключения,
 /// для применения нужен reconnect.
 final pendingReconnectProvider = Provider<bool>((ref) {
-  final vpn = ref.watch(vpnProvider);
-  if (!vpn.isConnected || vpn.appliedFingerprint == null) return false;
+  final (connected, fingerprint) = ref.watch(
+    vpnProvider.select((v) => (v.isConnected, v.appliedFingerprint)),
+  );
+  if (!connected || fingerprint == null) return false;
   final s = ref
       .watch(settingsProvider)
       .maybeWhen(data: (d) => d, orElse: () => null);
   if (s == null) return false;
-  return connectionFingerprint(s) != vpn.appliedFingerprint;
+  return connectionFingerprint(s) != fingerprint;
 });
