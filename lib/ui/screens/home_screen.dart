@@ -79,8 +79,23 @@ class HomeScreen extends ConsumerWidget {
                       ],
                     );
                   }
-                  // An inactive tab may be compressed by the keyboard.
-                  if (box.maxHeight < 160) return hero;
+                  // Preserve the plot even in a very short split-screen window.
+                  if (box.maxHeight < 160) {
+                    return Column(
+                      children: [
+                        Expanded(flex: 2, child: hero),
+                        Expanded(
+                          child: _Traffic(
+                            t: t,
+                            connected: vpn.isConnected,
+                            proxyOnly:
+                                vpn.isConnected &&
+                                vpn.appliedMode == 'proxyOnly',
+                          ),
+                        ),
+                      ],
+                    );
+                  }
                   final metricsHeight = (box.maxHeight * .45).clamp(
                     math.min(160.0, box.maxHeight * .60),
                     310.0,
@@ -88,7 +103,10 @@ class HomeScreen extends ConsumerWidget {
                   return Column(
                     children: [
                       Expanded(child: hero),
-                      SizedBox(height: metricsHeight.toDouble(), child: metrics),
+                      SizedBox(
+                        height: metricsHeight.toDouble(),
+                        child: metrics,
+                      ),
                     ],
                   );
                 },
@@ -322,7 +340,7 @@ class _StateInfo extends ConsumerWidget {
             _ => 'OFFLINE',
           };
     final color = vpn.isBlocked || failed
-        ? t.danger
+        ? t.dangerText
         : vpn.isConnected
         ? t.accentText
         : t.textDim;
@@ -366,7 +384,7 @@ class _StateInfo extends ConsumerWidget {
     } else if (vpn.isDisconnecting) {
       caption = 'Завершение сеанса…';
     } else if (!hasConfig) {
-      caption = hasServers ? 'Выберите сервер' : 'Добавьте конфигурацию';
+      caption = hasServers ? 'Выберите сервер' : 'Импорт по ссылке или QR-коду';
     } else {
       caption = 'Нажмите для подключения';
     }
@@ -945,7 +963,8 @@ class _Traffic extends ConsumerWidget {
       builder: (context, box) {
         final h = box.maxHeight;
         final line = MediaQuery.textScalerOf(context).scale(12);
-        final full = h >= line * 6 + 44;
+        // Keep a useful plot area before spending height on extra labels.
+        final full = h >= line * 6 + 60;
         final totals = h >= line * 3 + 44;
         final pad = full ? 14.0 : 10.0;
 
@@ -1017,7 +1036,7 @@ class _Traffic extends ConsumerWidget {
                             child: _FitLine(
                               proxyOnly
                                   ? 'SOCKS · без статистики TUN'
-                                  : 'ЗАГРУЗКА',
+                                  : 'ТРАФИК ↓',
                               style: label,
                             ),
                           ),
@@ -1048,9 +1067,9 @@ class _Traffic extends ConsumerWidget {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Flexible(child: _FitLine('↑ $upTotal', style: label)),
-                          const SizedBox(width: 4),
+                          const SizedBox(width: 12),
                           Flexible(child: _FitLine(duration, style: label)),
-                          const SizedBox(width: 4),
+                          const SizedBox(width: 12),
                           Flexible(
                             child: _FitLine('↓ $downTotal', style: label),
                           ),

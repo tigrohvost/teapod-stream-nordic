@@ -481,6 +481,127 @@ void main() {
     expect(find.text('OFFLINE'), findsOneWidget);
   });
 
+  testWidgets(
+    'version, journal and graph fit between the system bars and tabs',
+    (tester) async {
+      setPhoneSize(tester, width: 384, height: 832);
+      tester.view.padding = const FakeViewPadding(top: 28, bottom: 20);
+      addTearDown(tester.view.resetPadding);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      for (final channel in [
+        const MethodChannel(AppConstants.methodChannel),
+        const MethodChannel('${AppConstants.methodChannel}/events'),
+      ]) {
+        messenger.setMockMethodCallHandler(channel, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      final server = VpnConfig(
+        id: 'fixture',
+        name: 'Амстердам',
+        protocol: VpnProtocol.vless,
+        address: 'nl.example.test',
+        port: 443,
+        uuid: 'fixture',
+        security: VpnSecurity.tls,
+        transport: VpnTransport.tcp,
+        createdAt: DateTime(2026),
+        probeStatus: ProbeStatus.success,
+        lastPingedAt: DateTime.now(),
+        latencyMs: 46,
+      );
+      await tester.pumpWidget(
+        withOverrides(
+          const RepaintBoundary(key: Key('capture'), child: TeapodApp()),
+          selected: server,
+          lookup: () async =>
+              const IpInfo(ip: '192.0.2.17', country: 'NL', countryCode: 'NL'),
+          vpn: VpnState2(
+            connectionState: VpnState.connected,
+            appliedMode: 'all',
+            stats: VpnStats(
+              downloadSpeedBps: 2330000,
+              uploadSpeedBps: 82000,
+              uploadBytes: 12300435,
+              downloadBytes: 894907123,
+              connectedDuration: const Duration(minutes: 28, seconds: 45),
+              speedHistory: [
+                for (final v in [
+                  1,
+                  4,
+                  3,
+                  2,
+                  4,
+                  3,
+                  6,
+                  8,
+                  5,
+                  2,
+                  4,
+                  5,
+                  8,
+                  12,
+                  11,
+                  16,
+                  10,
+                  6,
+                  3,
+                  4,
+                  2,
+                  3,
+                  2,
+                  6,
+                  8,
+                  7,
+                  9,
+                  14,
+                  16,
+                  10,
+                  7,
+                  8,
+                  4,
+                  2,
+                  5,
+                  7,
+                  6,
+                  10,
+                  15,
+                  17,
+                  12,
+                  14,
+                  18,
+                ])
+                  SpeedPoint(downloadSpeed: v * 125000),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => precacheImage(
+          const AssetImage('assets/brave_opossum.png'),
+          tester.element(find.byType(HomeScreen)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final log = find.byTooltip('Журнал подключения');
+      expect(
+        tester.getTopLeft(find.text('v1.6.17-phone')).dy,
+        greaterThanOrEqualTo(28),
+      );
+      expect(
+        tester.getBottomLeft(find.byType(LiveSparkline)).dy,
+        lessThan(tester.getTopLeft(find.text('НАСТРОЙКИ')).dy),
+      );
+      expect(log.hitTestable(), findsOneWidget);
+      await capture(tester, 'home-online-phone');
+      await tester.tap(log);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byTooltip('Экспорт журнала').hitTestable(), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('the empty server row opens configuration import', (
     tester,
   ) async {

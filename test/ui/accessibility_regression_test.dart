@@ -17,6 +17,29 @@ void main() {
     AppTheme.sans();
     await GoogleFonts.pendingFonts();
   });
+  test('log warnings and errors stay legible in both palettes', () {
+    for (final t in [
+      TeapodTokens.dark(AppColors.accentCyan),
+      TeapodTokens.light(AppColors.accentCyan),
+      ...Brightness.values.map(TeapodTokens.pink),
+    ]) {
+      for (final color in [t.warningText, t.dangerText]) {
+        for (final background in [
+          t.bg,
+          Color.alphaBlend(color.withAlpha(0x14), t.bg),
+        ]) {
+          final a = color.computeLuminance();
+          final b = background.computeLuminance();
+          final ratio = ((a > b ? a : b) + .05) / ((a < b ? a : b) + .05);
+          expect(
+            ratio,
+            greaterThanOrEqualTo(4.5),
+            reason: '$color on $background',
+          );
+        }
+      }
+    }
+  });
   test('all preset text accents have 4.5 contrast on every surface', () {
     for (final accent in AppColors.accentPresets) {
       for (final t in [TeapodTokens.dark(accent), TeapodTokens.light(accent)]) {

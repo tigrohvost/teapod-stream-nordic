@@ -127,6 +127,18 @@ class TeapodTokens extends ThemeExtension<TeapodTokens> {
   final Color warning;
   final Color danger;
 
+  // Nord fills are intentionally muted. Text and filter labels need
+  // separate shades against the background and selected-filter tint.
+  Color get dangerText => palette == AppPalette.pink
+      ? danger
+      : bg.computeLuminance() < .5
+      ? const Color(0xFFFF9BA4)
+      : const Color(0xFF962C45);
+  Color get warningText =>
+      palette == AppPalette.nord && bg.computeLuminance() >= .5
+      ? const Color(0xFF75450F)
+      : warning;
+
   /// Foreground-only accent; fill/border tokens keep the selected palette.
   Color get accentText {
     final backgrounds = [

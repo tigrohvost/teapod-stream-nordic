@@ -174,8 +174,8 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
   }
 
   Color _lvlColor(LogLevel lvl, TeapodTokens t) => switch (lvl) {
-    LogLevel.error => t.danger,
-    LogLevel.warning => t.warning,
+    LogLevel.error => t.dangerText,
+    LogLevel.warning => t.warningText,
     LogLevel.info => t.accentText,
     LogLevel.debug => t.textMuted,
   };
@@ -365,7 +365,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
                       label: 'ERR',
                       count: errCount,
                       active: _filters.contains(LogLevel.error),
-                      color: t.danger,
+                      color: t.dangerText,
                       last: false,
                       onTap: () => setState(
                         () => _filters.contains(LogLevel.error)
@@ -378,7 +378,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
                       label: 'WRN',
                       count: wrnCount,
                       active: _filters.contains(LogLevel.warning),
-                      color: t.warning,
+                      color: t.warningText,
                       last: false,
                       onTap: () => setState(
                         () => _filters.contains(LogLevel.warning)
@@ -391,7 +391,7 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
                       label: 'INF',
                       count: infCount,
                       active: _filters.contains(LogLevel.info),
-                      color: t.accent,
+                      color: t.accentText,
                       last: false,
                       onTap: () => setState(
                         () => _filters.contains(LogLevel.info)
