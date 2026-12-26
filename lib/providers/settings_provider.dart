@@ -12,8 +12,9 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     // and saving it must all expose a consistent pair of profile and settings.
     final ready = ref.watch(profileProvider.future);
     final snapshot = ref.read(profileProvider).asData?.value;
-    if (snapshot != null)
+    if (snapshot != null) {
       return snapshot.activeProfile?.settings ?? _service.load();
+    }
     return ready.then<AppSettings>(
       (profiles) => profiles.activeProfile?.settings ?? _service.load(),
     );
