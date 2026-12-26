@@ -34,7 +34,7 @@ internal class PhysicalNetworks(
 
         // Never pin a stale preference over a usable validated alternative.
         fun snapshot(cm: ConnectivityManager, preferred: Network? = null): Network? =
-            chooseUplink(available(cm), preferred ?: cm.activeNetwork)
+            startUplink(available(cm), preferred, cm.activeNetwork)
 
         // DNS refreshes and link property ordering don't invalidate pinned sockets.
         private fun signature(properties: LinkProperties?) = properties?.let {

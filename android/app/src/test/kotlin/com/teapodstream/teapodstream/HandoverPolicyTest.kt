@@ -48,6 +48,20 @@ class HandoverPolicyTest {
         assertEquals("mobile", decideHandover(networks, null, false, false)!!.target)
     }
 
+    @Test fun failedWifiProofCannotSuppressMobileAddressChange() {
+        val networks = mutableMapOf("mobile" to lte, "wifi" to wifi)
+        val rebind = decideHandover(networks, "mobile", true, true)!!
+        assertEquals("mobile", rebind.target)
+        assertFalse(rebind.needsProof)
+        assertEquals("mobile", startUplink(networks, rebind.target, "wifi"))
+        // The new observer must still attempt the switch after proving the Wi-Fi exit.
+        assertTrue(decideHandover(networks, "mobile", false, true)!!.needsProof)
+        networks["mobile"] = lte.copy(validated = false)
+        assertEquals("wifi", startUplink(networks, rebind.target, "mobile"))
+        networks["mobile"] = lte.copy(portal = true)
+        assertEquals("wifi", startUplink(networks, rebind.target, "mobile"))
+    }
+
     @Test fun sameIdCanRecoverButNeverPinAnUnusableWifiOverMobile() {
         val networks = mutableMapOf("wifi" to wifi, "mobile" to lte)
         assertEquals("wifi", decideHandover(networks, "wifi", true, true)!!.target)
