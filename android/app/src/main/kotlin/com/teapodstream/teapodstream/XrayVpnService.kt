@@ -131,6 +131,7 @@ class XrayVpnService : VpnService() {
         // where foreign resolvers are filtered.
         private val CONNECTIVITY_CHECK_HOSTS = arrayOf("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111")
         private const val STATS_INTERVAL_MS = 1_000L
+        private const val DIRECT_PROBE_TIMEOUT_MS = 2_000
         // tun2socks + xray together (1.6.6 allowed 5 s + 3 s); past it the stop keeps
         // running in the background and only new starts wait for it.
         private const val STOP_THREAD_TIMEOUT_MS = 10_000L
@@ -1150,7 +1151,7 @@ class XrayVpnService : VpnService() {
                     physicalNetwork.bindSocket(socket)
                     socket.connect(
                         InetSocketAddress(CONNECTIVITY_CHECK_HOSTS[idx], 443),
-                        RECONNECT_DEBOUNCE_MS.toInt()
+                        DIRECT_PROBE_TIMEOUT_MS
                     )
                 }
                 lastGoodCheckHost = idx
