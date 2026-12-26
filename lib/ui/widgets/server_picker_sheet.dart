@@ -153,79 +153,91 @@ class _PickerRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ping = config.hasFreshProbe(DateTime.now()) ? config.latencyMs : null;
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      selected: isActive,
+      label: [
+        config.name,
+        _protoTag,
+        if (isLive) 'Текущий сервер',
+        if (ping != null) '$ping мс',
+      ].join(', '),
       onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Container(
-        decoration: BoxDecoration(
-          color: isActive ? t.accentFade : Colors.transparent,
-          border: Border(bottom: BorderSide(color: t.lineSoft)),
-        ),
-        child: Stack(
-          children: [
-            if (isActive)
-              Positioned(
-                left: 0,
-                top: 0,
-                bottom: 0,
-                child: Container(width: 2, color: t.accent),
-              ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 11, 20, 11),
-              child: Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: isActive ? t.accent : t.line),
-                    ),
-                    constraints: const BoxConstraints(minWidth: 44),
-                    child: Text(
-                      _protoTag,
-                      textAlign: TextAlign.center,
-                      style: AppTheme.mono(
-                        size: 10,
-                        color: isActive ? t.accentText : t.textDim,
-                        letterSpacing: 1,
+      excludeSemantics: true,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 48),
+          decoration: BoxDecoration(
+            color: isActive ? t.accentFade : Colors.transparent,
+            border: Border(bottom: BorderSide(color: t.lineSoft)),
+          ),
+          child: Stack(
+            children: [
+              if (isActive)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: Container(width: 2, color: t.accent),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 11, 20, 11),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: isActive ? t.accent : t.line),
+                      ),
+                      constraints: const BoxConstraints(minWidth: 44),
+                      child: Text(
+                        _protoTag,
+                        textAlign: TextAlign.center,
+                        style: AppTheme.mono(
+                          size: 10,
+                          color: isActive ? t.accentText : t.textDim,
+                          letterSpacing: 1,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      config.name,
-                      style: AppTheme.sans(
-                        size: 13,
-                        weight: FontWeight.w500,
-                        color: t.text,
-                        letterSpacing: -0.2,
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        config.name,
+                        style: AppTheme.sans(
+                          size: 13,
+                          weight: FontWeight.w500,
+                          color: t.text,
+                          letterSpacing: -0.2,
+                        ),
+                        overflow: TextOverflow.ellipsis,
                       ),
-                      overflow: TextOverflow.ellipsis,
                     ),
-                  ),
-                  if (isLive) ...[
-                    const SizedBox(width: 8),
-                    Icon(
-                      Icons.check_circle_outline,
-                      color: t.accentText,
-                      size: 20,
-                      semanticLabel: 'Текущий сервер',
-                    ),
-                  ] else if (ping != null &&
-                      MediaQuery.textScalerOf(context).scale(11) <= 16) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      'TCP ${ping}ms',
-                      style: AppTheme.mono(size: 11, color: t.accentText),
-                    ),
+                    if (isLive) ...[
+                      const SizedBox(width: 8),
+                      Icon(
+                        Icons.check_circle_outline,
+                        color: t.accentText,
+                        size: 20,
+                      ),
+                    ] else if (ping != null &&
+                        MediaQuery.textScalerOf(context).scale(11) <= 16) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        'TCP ${ping}ms',
+                        style: AppTheme.mono(size: 11, color: t.accentText),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

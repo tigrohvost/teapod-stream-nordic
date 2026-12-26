@@ -486,6 +486,88 @@ void main() {
     );
   }
 
+  for (final scale in [1.0, 1.5, 2.0]) {
+    for (final size in [
+      const Size(320, 460),
+      const Size(360, 640),
+      const Size(640, 216),
+    ]) {
+      testWidgets('switch confirmation and picker $size $scale', (
+        tester,
+      ) async {
+        final selected = b.copyWith(
+          name: 'Альтернативный сервер с очень длинным названием',
+        );
+        final live = a.copyWith(
+          name: 'Действующий сервер с очень длинным названием',
+        );
+        await pumpScreen(
+          tester,
+          width: size.width,
+          height: size.height,
+          scale: scale,
+          selected: selected,
+          other: live,
+          vpn: VpnState2(
+            connectionState: VpnState.connected,
+            appliedServerIdentity: live.connectionIdentity,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('Применить').hitTestable(), findsOneWidget);
+        await tester.tap(find.text('Применить'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Переключить').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('Отмена'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.tap(find.textContaining('Сейчас · Действующий'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Выбор сервера'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text(live.name),
+          50,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pump();
+        expect(find.bySemanticsLabel(RegExp('Текущий сервер')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+      testWidgets('switch from configurations $size $scale', (tester) async {
+        SharedPreferences.setMockInitialValues({'cfg_hide_groups': true});
+        await pumpScreen(
+          tester,
+          width: size.width,
+          height: size.height,
+          scale: scale,
+          screen: const ConfigsScreen(),
+          selected: b,
+          other: a,
+          vpn: VpnState2(
+            connectionState: VpnState.connected,
+            appliedServerIdentity: a.connectionIdentity,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('Сейчас · Oslo'), findsOneWidget);
+        expect(find.text('Выбран · Riga'), findsOneWidget);
+        expect(find.text('Применить').hitTestable(), findsOneWidget);
+        expect(
+          find.byTooltip('Добавить конфигурацию').hitTestable(),
+          findsOneWidget,
+        );
+        expect(find.text('Riga').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        if (size.width == 320) {
+          await capture(tester, 'configs-selection-$scale');
+        }
+      });
+    }
+  }
+
   final longConfig =
       VlessParser.parseUri('trojan://fixture@owned.example.test:443')!.copyWith(
         name:

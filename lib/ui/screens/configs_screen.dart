@@ -15,7 +15,6 @@ import '../../providers/vpn_provider.dart';
 import '../../core/interfaces/vpn_engine.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
-import '../widgets/hero_panel.dart';
 import '../widgets/pressable.dart';
 import '../widgets/reconnect_banner.dart';
 import 'add_config_screen.dart';
@@ -101,7 +100,7 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            _CfgHeaderStrip(
+            _ConfigToolbar(
               t: t,
               total: configStateAsync.maybeWhen(
                 data: (d) => d.configs.length + d.subscriptions.length,
@@ -116,9 +115,6 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
                     : null,
                 orElse: () => null,
               ),
-            ),
-            _CfgTitlePanel(
-              t: t,
               onAdd: () => _openAddConfig(context),
               onRefreshAll: configStateAsync.maybeWhen(
                 data: (s) => s.subscriptions.isNotEmpty
@@ -165,11 +161,26 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
                           ],
                         ),
                       ),
-                      TextButton(
-                        onPressed: () => applyConnectionChanges(context, ref),
-                        child: Text(
-                          'Применить',
-                          style: AppTheme.sans(size: 13, color: t.accentText),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: (MediaQuery.sizeOf(context).width * .3)
+                              .clamp(88.0, 136.0),
+                        ),
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          onPressed: () => applyConnectionChanges(context, ref),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'Применить',
+                              style: AppTheme.sans(
+                                size: 13,
+                                color: t.accentText,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -1056,196 +1067,122 @@ class _ConfigsScreenState extends ConsumerState<ConfigsScreen> {
   }
 }
 
-// ── Console header strip ──────────────────────────────────────────
-
-class _CfgHeaderStrip extends StatelessWidget {
+/// Keep the list and the pending switch reachable even with enlarged text
+/// or split-screen. Counts yield space to the five labelled actions.
+class _ConfigToolbar extends StatelessWidget {
   final TeapodTokens t;
   final int total;
   final bool isPinging;
   final VoidCallback? onPing;
-
-  const _CfgHeaderStrip({
-    required this.t,
-    required this.total,
-    required this.isPinging,
-    this.onPing,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final totalStr = total.toString().padLeft(2, '0');
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: t.line)),
-      ),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        spacing: 12,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          Text(
-            'teapod.stream // configs',
-            style: AppTheme.mono(
-              size: 10,
-              color: t.textMuted,
-              letterSpacing: 1,
-            ),
-          ),
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 12,
-            children: [
-              if (onPing != null)
-                TextButton(
-                  onPressed: onPing,
-                  child: Text(
-                    isPinging ? 'отмена' : 'TCP ping',
-                    style: AppTheme.mono(size: 10, color: t.accentText),
-                  ),
-                ),
-              Text(
-                'total [$totalStr]',
-                style: AppTheme.mono(
-                  size: 10,
-                  color: t.textMuted,
-                  letterSpacing: 1,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Title panel ───────────────────────────────────────────────────
-
-class _CfgTitlePanel extends StatelessWidget {
-  final TeapodTokens t;
   final VoidCallback onAdd;
   final VoidCallback? onRefreshAll;
   final bool isRefreshing;
   final VoidCallback onSettings;
   final VoidCallback? onExport;
 
-  const _CfgTitlePanel({
+  const _ConfigToolbar({
     required this.t,
+    required this.total,
+    required this.isPinging,
+    this.onPing,
     required this.onAdd,
     this.onRefreshAll,
-    this.isRefreshing = false,
+    required this.isRefreshing,
     required this.onSettings,
     this.onExport,
   });
 
   @override
   Widget build(BuildContext context) {
-    return HeroPanel(
-      t: t,
-      tagline: 'КОНФИГУРАЦИИ',
-      title: 'CONFIGS',
-      subtitle: Text(
-        'subs · standalone · imported',
-        style: AppTheme.mono(size: 11, color: t.textDim, letterSpacing: 0.5),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: t.line)),
       ),
-      trailing: Row(
-        children: [
-          _IconBtn(
-            t: t,
-            icon: Icons.tune_rounded,
-            accent: false,
-            label: 'настройки отображения',
-            onTap: onSettings,
-          ),
-          const SizedBox(width: 6),
-          _IconBtn(
-            t: t,
-            icon: Icons.ios_share_rounded,
-            accent: false,
-            label: 'экспорт подключений',
-            onTap: onExport,
-          ),
-          const SizedBox(width: 6),
-          if (isRefreshing)
-            SizedBox(
-              width: 32,
-              height: 32,
-              child: Center(
-                child: SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    color: t.textDim,
-                    strokeWidth: 1.2,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final actions = [
+            if (onPing != null)
+              IconButton(
+                tooltip: isPinging ? 'Остановить замер' : 'Измерить задержку',
+                onPressed: onPing,
+                icon: Icon(
+                  isPinging ? Icons.stop_rounded : Icons.speed_rounded,
+                ),
+              ),
+            IconButton(
+              tooltip: 'Настройки отображения',
+              onPressed: onSettings,
+              icon: const Icon(Icons.tune_rounded),
+            ),
+            if (onExport != null)
+              IconButton(
+                tooltip: 'Экспорт подключений',
+                onPressed: onExport,
+                icon: const Icon(Icons.ios_share_rounded),
+              ),
+            if (isRefreshing)
+              SizedBox.square(
+                dimension: 48,
+                child: Center(
+                  child: SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(
+                      semanticsLabel: 'Обновление подписок',
+                      color: t.accentText,
+                      strokeWidth: 2,
+                    ),
+                  ),
+                ),
+              )
+            else if (onRefreshAll != null)
+              IconButton(
+                tooltip: 'Обновить подписки',
+                onPressed: onRefreshAll,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            IconButton(
+              tooltip: 'Добавить конфигурацию',
+              onPressed: onAdd,
+              style: IconButton.styleFrom(
+                backgroundColor: t.accentFade,
+                foregroundColor: t.accentText,
+              ),
+              icon: const Icon(Icons.add_rounded),
+            ),
+          ];
+          final free = box.maxWidth - 48 * actions.length;
+          if (free < 0) return Wrap(children: actions);
+          final font = MediaQuery.textScalerOf(context).scale(15);
+          final title = free > font * (6.5 + total.toString().length * .7)
+              ? 'Конфиги · $total'
+              : 'Конфиги';
+          return Row(
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      title,
+                      semanticsLabel: 'Конфигурации и подписки, всего $total',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.sans(
+                        size: 15,
+                        weight: FontWeight.w600,
+                        color: t.text,
+                      ),
+                    ),
                   ),
                 ),
               ),
-            )
-          else
-            _IconBtn(
-              t: t,
-              icon: Icons.refresh_rounded,
-              accent: false,
-              label: 'обновить подписки',
-              onTap: onRefreshAll,
-            ),
-          const SizedBox(width: 6),
-          _IconBtn(
-            t: t,
-            icon: Icons.add_rounded,
-            accent: true,
-            label: 'добавить',
-            onTap: onAdd,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _IconBtn extends StatelessWidget {
-  final TeapodTokens t;
-  final IconData icon;
-  final bool accent;
-  final String label;
-  final VoidCallback? onTap;
-
-  const _IconBtn({
-    required this.t,
-    required this.icon,
-    required this.accent,
-    required this.label,
-    this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      label: label,
-      button: true,
-      enabled: onTap != null,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            color: accent ? t.accent : Colors.transparent,
-            border: Border.all(color: accent ? t.accent : t.line),
-          ),
-          child: Icon(
-            icon,
-            size: 15,
-            color: accent
-                ? t.bg
-                : onTap != null
-                ? t.textDim
-                : t.textMuted,
-          ),
-        ),
+              ...actions,
+            ],
+          );
+        },
       ),
     );
   }
@@ -2374,36 +2311,39 @@ class _EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<TeapodTokens>()!;
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            '[ no configs ]',
-            style: AppTheme.mono(
-              size: 14,
-              color: t.textMuted,
-              letterSpacing: 1,
-            ),
-          ),
-          const SizedBox(height: 20),
-          Text(
-            'Добавьте конфигурацию\nили подписку',
-            textAlign: TextAlign.center,
-            style: AppTheme.sans(size: 14, color: t.textDim),
-          ),
-          const SizedBox(height: 24),
-          GestureDetector(
-            onTap: onAdd,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              color: t.accent,
-              child: Text(
-                '+ ADD CONFIG',
-                style: AppTheme.mono(size: 11, color: t.bg, letterSpacing: 1),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Добавьте сервер или подписку',
+              textAlign: TextAlign.center,
+              style: AppTheme.sans(
+                size: 18,
+                weight: FontWeight.w600,
+                color: t.text,
               ),
             ),
-          ),
-        ],
+            const SizedBox(height: 10),
+            Text(
+              'Вставьте ссылку или отсканируйте QR-код.',
+              textAlign: TextAlign.center,
+              style: AppTheme.sans(size: 14, color: t.textDim),
+            ),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: t.accent,
+                foregroundColor: t.bg,
+                minimumSize: const Size(120, 48),
+              ),
+              onPressed: onAdd,
+              icon: const Icon(Icons.add),
+              label: const Text('Добавить'),
+            ),
+          ],
+        ),
       ),
     );
   }
